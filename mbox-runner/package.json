@@ -1,0 +1,12 @@
+{
+  "name": "mbox-runner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Authenticated remote Linux diagnostics runner",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "engines": { "node": ">=22" }
+}

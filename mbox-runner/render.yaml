@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: mbox-runner
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: RUNNER_TEST_TOKEN
+        sync: false

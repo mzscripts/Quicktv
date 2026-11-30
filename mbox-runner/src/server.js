@@ -1,0 +1,122 @@
+'use strict';
+
+const http = require('node:http');
+const os = require('node:os');
+const { isAuthorized } = require('./auth');
+const { health } = require('./routes/health');
+const { diagnostics } = require('./routes/test');
+const { runOne } = require('./services/safe-commands');
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const SERVICE = 'mbox-runner';
+const VERSION = require('../package.json').version;
+
+function send(response, status, payload) {
+  const body = JSON.stringify(payload);
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+    'permissions-policy': 'camera=(), microphone=(), geolocation=()'
+  });
+  response.end(body);
+}
+
+function readJson(request, limit = 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    let oversized = false;
+    request.on('data', (chunk) => {
+      if (oversized) return;
+      size += chunk.length;
+      if (size > limit) {
+        oversized = true;
+        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+        request.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => {
+      if (size === 0) return resolve(null);
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { reject(Object.assign(new Error('Malformed JSON request body'), { status: 400 })); }
+    });
+    request.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (request, response) => {
+  const started = Date.now();
+  let url;
+  try { url = new URL(request.url, 'http://localhost'); }
+  catch { send(response, 400, { error: 'Bad request' }); return; }
+  // Log only method, path, status and duration. Never log headers or query values.
+  response.on('finish', () => process.stdout.write(`${request.method} ${url.pathname} ${response.statusCode} ${Date.now() - started}ms\n`));
+
+  try {
+    if (request.method === 'GET' && url.pathname === '/') {
+      send(response, 200, { service: SERVICE, version: VERSION, endpoints: ['GET /', 'GET /health', 'POST /api/test', 'GET /api/info'] });
+      return;
+    }
+    if (request.method === 'GET' && url.pathname === '/health') {
+      send(response, 200, health());
+      return;
+    }
+    if ((request.method === 'POST' && url.pathname === '/api/test') || (request.method === 'GET' && url.pathname === '/api/info')) {
+      if (!isAuthorized(request)) {
+        send(response, 401, { error: 'Unauthorized' });
+        return;
+      }
+      if (request.method === 'POST') {
+        const contentType = request.headers['content-type'];
+        if (contentType && !contentType.toLowerCase().startsWith('application/json')) {
+          send(response, 415, { error: 'Content-Type must be application/json' });
+          return;
+        }
+        const body = await readJson(request);
+        if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+          send(response, 400, { error: 'JSON body must be an object' });
+          return;
+        }
+        send(response, 200, await diagnostics());
+        return;
+      }
+      const python = await runOne({ name: 'python3 --version', file: 'python3', args: ['--version'] });
+      send(response, 200, {
+        platform: os.platform(), architecture: os.arch(), nodeVersion: process.version,
+        pythonVersion: (python.stdout || python.stderr).trim() || null,
+        uptime: process.uptime()
+      });
+      return;
+    }
+    send(response, 404, { error: 'Not found' });
+  } catch (error) {
+    if (!response.headersSent && !response.destroyed) send(response, error.status || 500, { error: error.status ? error.message : 'Internal server error' });
+    if (!error.status) process.stderr.write(`Request failed: ${error.message}\n`);
+  }
+});
+
+server.headersTimeout = 10000;
+server.requestTimeout = 10000;
+server.keepAliveTimeout = 5000;
+
+function shutdown(signal) {
+  process.stdout.write(`Received ${signal}; shutting down\n`);
+  server.close((error) => {
+    if (error) {
+      process.stderr.write(`Shutdown failed: ${error.message}\n`);
+      process.exitCode = 1;
+    }
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+server.listen(PORT, '0.0.0.0', () => process.stdout.write(`${SERVICE} listening on 0.0.0.0:${PORT}\n`));
