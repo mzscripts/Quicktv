@@ -6,6 +6,7 @@ const { isAuthorized } = require('./auth');
 const { health } = require('./routes/health');
 const { diagnostics } = require('./routes/test');
 const { runOne } = require('./services/safe-commands');
+const { TerminalService } = require('./services/terminal');
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const SERVICE = 'mbox-runner';
@@ -51,7 +52,9 @@ function readJson(request, limit = 1024) {
   });
 }
 
-const server = http.createServer(async (request, response) => {
+function createRunnerServer() {
+  const terminal = new TerminalService();
+  const server = http.createServer(async (request, response) => {
   const started = Date.now();
   let url;
   try { url = new URL(request.url, 'http://localhost'); }
@@ -61,16 +64,31 @@ const server = http.createServer(async (request, response) => {
 
   try {
     if (request.method === 'GET' && url.pathname === '/') {
-      send(response, 200, { service: SERVICE, version: VERSION, endpoints: ['GET /', 'GET /health', 'POST /api/test', 'GET /api/info'] });
+      send(response, 200, { service: SERVICE, version: VERSION, endpoints: ['GET /', 'GET /health', 'POST /api/test', 'GET /api/info', 'POST /api/terminal/ticket', 'WS /ws/terminal'] });
       return;
     }
     if (request.method === 'GET' && url.pathname === '/health') {
       send(response, 200, health());
       return;
     }
-    if ((request.method === 'POST' && url.pathname === '/api/test') || (request.method === 'GET' && url.pathname === '/api/info')) {
+    if ((request.method === 'POST' && url.pathname === '/api/terminal/ticket') || (request.method === 'POST' && url.pathname === '/api/test') || (request.method === 'GET' && url.pathname === '/api/info')) {
       if (!isAuthorized(request)) {
         send(response, 401, { error: 'Unauthorized' });
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/terminal/ticket') {
+        const contentType = request.headers['content-type'];
+        if (contentType && !contentType.toLowerCase().startsWith('application/json')) {
+          send(response, 415, { error: 'Content-Type must be application/json' });
+          return;
+        }
+        const body = await readJson(request);
+        if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+          send(response, 400, { error: 'JSON body must be an object' });
+          return;
+        }
+        const result = terminal.issueTicket(request.socket.remoteAddress || 'unknown');
+        send(response, result.status, result.body);
         return;
       }
       if (request.method === 'POST') {
@@ -105,18 +123,29 @@ const server = http.createServer(async (request, response) => {
 server.headersTimeout = 10000;
 server.requestTimeout = 10000;
 server.keepAliveTimeout = 5000;
-
-function shutdown(signal) {
-  process.stdout.write(`Received ${signal}; shutting down\n`);
-  server.close((error) => {
-    if (error) {
-      process.stderr.write(`Shutdown failed: ${error.message}\n`);
-      process.exitCode = 1;
-    }
-  });
-  setTimeout(() => process.exit(1), 10000).unref();
+  server.on('upgrade', (request, socket, head) => terminal.handleUpgrade(request, socket, head));
+  return { server, terminal };
 }
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
-server.listen(PORT, '0.0.0.0', () => process.stdout.write(`${SERVICE} listening on 0.0.0.0:${PORT}\n`));
+if (require.main === module) {
+  const { server, terminal } = createRunnerServer();
+  let shuttingDown = false;
+  function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stdout.write(`Received ${signal}; shutting down\n`);
+    terminal.shutdown();
+    server.close((error) => {
+      if (error) {
+        process.stderr.write(`Shutdown failed: ${error.message}\n`);
+        process.exitCode = 1;
+      }
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  server.listen(PORT, '0.0.0.0', () => process.stdout.write(`${SERVICE} listening on 0.0.0.0:${PORT}\n`));
+}
+
+module.exports = { createRunnerServer };

@@ -7,4 +7,5 @@ npm-debug.log*
 README.md
 docs
 scripts
+test
 .DS_Store

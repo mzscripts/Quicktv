@@ -6,18 +6,18 @@ The Node server uses only built-in modules. `GET /health` is intentionally publi
 
 The container uses Debian slim for broad native compatibility, installs Python 3 and CA certificates, and runs Node as an unprivileged user. There is no persistent disk or stateful service. Render provides HTTPS termination.
 
-## Milestone 2: constrained interactive PTY
+## Phase 1: constrained interactive PTY (implemented)
 
-If interactive MovieBox-TUI is later required, the likely shape is a Node service using `node-pty` and an authenticated WebSocket endpoint, with a local Python WebSocket client. A session-create request would return a short-lived opaque session ID; the client then connects to that session's output stream, sends terminal input and resize events, and requests termination. The server would stream PTY output as binary/text frames and enforce one owner per session.
+`POST /api/terminal/ticket` requires the existing bearer token and issues a random 256-bit ticket. Only its SHA-256 digest is kept in memory. A ticket is valid for 30 seconds, is single-use, and is redeemed in the first JSON text message after connecting to `WS /ws/terminal`. Bearer tokens and tickets are not accepted in query strings. The ticket endpoint is rate limited and the service bounds outstanding tickets and unauthenticated sockets.
 
-Before implementation, add all of these controls:
+The service uses `node-pty` and `ws`. It launches only `process.execPath` with the fixed `src/terminal/console.js` entrypoint, a sanitized environment, and a fresh temporary home directory. The console accepts only `help`, `status`, `uname`, `node`, `python`, `disk`, `size`, and `exit`. It does not launch a shell, and client messages cannot choose a command or executable. Existing diagnostics keep their own fixed `spawn` argument arrays.
 
-- Authenticate both session creation and every WebSocket upgrade; reject unauthenticated upgrades before allocating a PTY.
-- Spawn only an explicitly allowlisted executable with fixed arguments. Never offer a shell or arbitrary command field.
-- Run each session with isolated temporary home/data directories and no application secrets in its environment.
-- Enforce per-user and global session counts, CPU/memory/process limits, bounded input and output buffers, and a hard session lifetime.
-- Expire idle sessions, terminate the process group on disconnect or timeout, and clean temporary data.
-- Validate terminal dimensions and resize events; cap frame size and apply backpressure.
-- Keep the service non-root and restrict filesystem/network access as much as the chosen host allows.
+The server permits one PTY session and four total WebSocket connections, enforces a five-second authentication deadline, 10-minute session limit, two-minute idle timeout, 64 KiB cumulative input, 1 MiB cumulative output, bounded WebSocket buffering, limited terminal dimensions, and a five-second timeout/16 KiB output cap for each diagnostic command. It sends ping frames every 30 seconds, ends sessions on disconnect, kills the PTY on termination or shutdown, and removes the temporary home directory. Docker retains the existing unprivileged `runner` account. CPU/memory isolation is provided only by the host's service/container limits; Render Free does not provide per-session process limits through this application.
+
+Run the integration suite with `npm test`. A local interactive client is available as `node scripts/terminal_client.js` after starting the server and setting `RUNNER_TEST_TOKEN`. Render supports WebSockets over the same web-service port, but connections end when an instance is replaced. The client must create a new ticket and session after reconnecting; terminal state is not persisted.
+
+## Later MovieBox-TUI work
+
+MovieBox-TUI is not installed or allowlisted in this phase. Before any later integration, separately verify its current Linux release target, TTY behavior, player configuration, and applicable usage rights. Do not add a general shell as a shortcut to the app. If the app is added, revise the executable allowlist, environment isolation, per-session resource budget, and player strategy first.
 
 Render's single free web service can restart or sleep, so it is not a durable interactive-terminal host. In particular, do not treat its ephemeral filesystem or process lifetime as session persistence.

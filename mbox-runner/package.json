@@ -6,7 +6,17 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
   },
-  "engines": { "node": ">=22" }
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.1"
+  },
+  "allowScripts": {
+    "node-pty@1.1.0": true
+  }
 }

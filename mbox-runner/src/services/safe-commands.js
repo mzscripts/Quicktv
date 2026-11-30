@@ -69,4 +69,10 @@ async function runDiagnostics() {
   return results;
 }
 
-module.exports = { runDiagnostics, runOne, COMMANDS };
+async function runNamedCommand(name) {
+  const command = COMMANDS.find((entry) => entry.name === name);
+  if (!command) throw new Error('Command is not allowlisted');
+  return runOne(command);
+}
+
+module.exports = { runDiagnostics, runNamedCommand, runOne, COMMANDS };

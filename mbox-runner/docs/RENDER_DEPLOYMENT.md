@@ -30,6 +30,16 @@ python3 scripts/test_render.py
 
 The client uses a 120-second timeout to allow for a cold start. It does not print the token. A `401` means the secret supplied to the service and client differs or is missing. Check the service's environment settings and redeploy/restart after correcting it.
 
+For an interactive session, keep the same `RUNNER_URL` and `RUNNER_TEST_TOKEN` variables and run:
+
+```sh
+node scripts/terminal_client.js
+```
+
+The client requests a short-lived ticket over authenticated HTTPS, then uses `wss:` and sends the ticket in the first WebSocket message. The ticket is never placed in the URL.
+
 ## Operational notes
 
-Render free services can spin down and have ephemeral filesystems. This service stores no data, so that is acceptable for diagnostics. The `/health` endpoint is public by design; all diagnostic endpoints require the token. Rotate the token through Render's environment settings and update the local client environment. Do not expose a PTY or install a media player as part of this first milestone.
+Render free services can spin down and have ephemeral filesystems. This service stores no data, so that is acceptable for diagnostics. The `/health` endpoint is public by design; all diagnostic endpoints require the token. Rotate the token through Render's environment settings and update the local client environment.
+
+Render supports WebSocket connections on the same public web-service port and may close them when an instance is replaced. A disconnected PTY session is terminated and cannot be resumed; request a new ticket to reconnect. This service allows one PTY session at a time and runs a fixed diagnostic console only. It does not install MovieBox-TUI or provide a shell.

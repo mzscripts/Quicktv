@@ -1,0 +1,307 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const pty = require('node-pty');
+const { WebSocket, WebSocketServer } = require('ws');
+
+const TICKET_TTL_MS = 30_000;
+const MAX_TICKETS = 32;
+const MAX_CONNECTIONS = 4;
+const MAX_TICKETS_PER_IP_PER_MINUTE = 10;
+const AUTH_TIMEOUT_MS = 5_000;
+const SESSION_TIMEOUT_MS = 10 * 60_000;
+const IDLE_TIMEOUT_MS = 2 * 60_000;
+const HEARTBEAT_MS = 30_000;
+const MAX_INPUT_BYTES = 64 * 1024;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_WS_BUFFERED_BYTES = 64 * 1024;
+const MAX_INPUT_MESSAGE_BYTES = 2048;
+const MAX_COLS = 200;
+const MAX_ROWS = 80;
+
+function ticketDigest(ticket) {
+  return crypto.createHash('sha256').update(ticket).digest('hex');
+}
+
+function jsonMessage(value) {
+  return JSON.stringify(value);
+}
+
+class TerminalService {
+  constructor() {
+    this.tickets = new Map();
+    this.ticketRates = new Map();
+    this.openSockets = 0;
+    this.activeSession = null;
+    this.shuttingDown = false;
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
+    this.heartbeat = setInterval(() => this.pingClients(), HEARTBEAT_MS);
+    this.heartbeat.unref();
+  }
+
+  issueTicket(clientKey) {
+    if (this.shuttingDown) return { status: 503, body: { error: 'Service is shutting down' } };
+    const now = Date.now();
+    for (const [digest, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(digest);
+    for (const [key, rate] of this.ticketRates) if (rate.windowStart + 60_000 <= now) this.ticketRates.delete(key);
+    if (this.tickets.size >= MAX_TICKETS) return { status: 429, body: { error: 'Too many outstanding terminal tickets' } };
+    if (!this.ticketRates.has(clientKey) && this.ticketRates.size >= 1024) {
+      const oldestKey = this.ticketRates.keys().next().value;
+      if (oldestKey !== undefined) this.ticketRates.delete(oldestKey);
+    }
+
+    const rate = this.ticketRates.get(clientKey);
+    if (rate && rate.windowStart + 60_000 > now && rate.count >= MAX_TICKETS_PER_IP_PER_MINUTE) {
+      return { status: 429, body: { error: 'Too many terminal ticket requests' } };
+    }
+    if (!rate || rate.windowStart + 60_000 <= now) this.ticketRates.set(clientKey, { windowStart: now, count: 1 });
+    else rate.count += 1;
+
+    const ticket = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = now + TICKET_TTL_MS;
+    this.tickets.set(ticketDigest(ticket), { expiresAt });
+    return { status: 201, body: { ticket, expiresAt: new Date(expiresAt).toISOString(), websocketPath: '/ws/terminal' } };
+  }
+
+  redeemTicket(ticket) {
+    if (typeof ticket !== 'string' || ticket.length < 32 || ticket.length > 128) return false;
+    const digest = ticketDigest(ticket);
+    const record = this.tickets.get(digest);
+    if (!record) return false;
+    this.tickets.delete(digest);
+    return record.expiresAt > Date.now();
+  }
+
+  handleUpgrade(request, socket, head) {
+    let pathname;
+    try { pathname = new URL(request.url, 'http://localhost').pathname; }
+    catch { socket.destroy(); return; }
+    if (pathname !== '/ws/terminal' || request.url.includes('?')) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (this.shuttingDown || this.openSockets >= MAX_CONNECTIONS) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    this.openSockets += 1;
+    socket.once('close', () => { this.openSockets = Math.max(0, this.openSockets - 1); });
+    this.wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.isAlive = true;
+      ws.on('error', () => {});
+      this.wss.emit('connection', ws, request);
+      this.authenticateSocket(ws);
+    });
+  }
+
+  authenticateSocket(ws) {
+    let settled = false;
+    const authTimer = setTimeout(() => {
+      if (!settled) ws.close(4401, 'Authentication required');
+    }, AUTH_TIMEOUT_MS);
+    authTimer.unref();
+
+    const onMessage = (data, isBinary) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(authTimer);
+      ws.off('message', onMessage);
+      if (isBinary) {
+        ws.close(1008, 'Text authentication message required');
+        return;
+      }
+      let message;
+      try { message = JSON.parse(data.toString('utf8')); }
+      catch { ws.close(1008, 'Invalid authentication message'); return; }
+      if (!message || message.type !== 'auth' || !this.redeemTicket(message.ticket)) {
+        ws.close(4401, 'Invalid or expired ticket');
+        return;
+      }
+      if (this.activeSession) {
+        ws.close(4409, 'A terminal session is already active');
+        return;
+      }
+      this.startSession(ws).catch(() => ws.close(1011, 'Could not start terminal session'));
+    };
+    ws.on('message', onMessage);
+    ws.once('close', () => clearTimeout(authTimer));
+  }
+
+  async startSession(ws) {
+    if (this.shuttingDown || this.activeSession || ws.readyState !== WebSocket.OPEN) {
+      ws.close(1013, 'Terminal service is unavailable');
+      return;
+    }
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'mbox-terminal-'));
+    if (this.shuttingDown || this.activeSession || ws.readyState !== WebSocket.OPEN) {
+      await fs.rm(home, { recursive: true, force: true });
+      ws.close(1013, 'Terminal service is unavailable');
+      return;
+    }
+
+    const env = {
+      PATH: '/usr/local/bin:/usr/bin:/bin',
+      HOME: home,
+      TERM: 'xterm-256color',
+      LANG: 'C.UTF-8',
+      NO_COLOR: '1'
+    };
+    const session = {
+      ws, home, pty: null, startedAt: Date.now(), lastActivityAt: Date.now(),
+      inputBytes: 0, outputBytes: 0, finished: false, timers: []
+    };
+    this.activeSession = session;
+    try {
+      // Fixed Node executable and fixed console entrypoint: no shell or client-selected command is spawned.
+      session.pty = pty.spawn(process.execPath, [path.join(__dirname, '../terminal/console.js')], {
+        name: 'xterm-256color', cols: 80, rows: 24, cwd: home, env, encoding: 'utf8'
+      });
+    } catch (error) {
+      this.activeSession = null;
+      await fs.rm(home, { recursive: true, force: true });
+      throw error;
+    }
+
+    const timer = (fn, delay) => {
+      const id = setTimeout(fn, delay);
+      id.unref();
+      session.timers.push(id);
+    };
+    timer(() => this.finishSession(session, 'session_timeout'), SESSION_TIMEOUT_MS);
+    const idleCheck = () => {
+      if (session.finished) return;
+      if (Date.now() - session.lastActivityAt >= IDLE_TIMEOUT_MS) {
+        this.finishSession(session, 'idle_timeout');
+        return;
+      }
+      timer(idleCheck, IDLE_TIMEOUT_MS);
+    };
+    timer(idleCheck, IDLE_TIMEOUT_MS);
+
+    session.pty.onData((data) => {
+      if (session.finished || ws.readyState !== WebSocket.OPEN) return;
+      const bytes = Buffer.byteLength(data);
+      session.outputBytes += bytes;
+      const frame = jsonMessage({ type: 'output', data });
+      if (session.outputBytes > MAX_OUTPUT_BYTES || ws.bufferedAmount + Buffer.byteLength(frame) > MAX_WS_BUFFERED_BYTES) {
+        this.finishSession(session, 'output_limit');
+        return;
+      }
+      ws.send(frame, (error) => {
+        if (error) this.finishSession(session, 'socket_error');
+      });
+    });
+    session.pty.onExit(({ exitCode, signal }) => {
+      this.finishSession(session, 'process_exit', { exitCode, signal });
+    });
+
+    ws.on('message', (data, isBinary) => this.handleSessionMessage(session, data, isBinary));
+    ws.once('close', () => this.finishSession(session, 'disconnect'));
+    ws.once('error', () => this.finishSession(session, 'socket_error'));
+    ws.on('pong', () => { ws.isAlive = true; });
+    ws.send(jsonMessage({ type: 'ready', cols: 80, rows: 24, maxSessionSeconds: SESSION_TIMEOUT_MS / 1000 }));
+  }
+
+  handleSessionMessage(session, data, isBinary) {
+    if (session.finished) return;
+    session.lastActivityAt = Date.now();
+    if (isBinary || data.length > 3072) {
+      this.protocolError(session, 'Messages must be small JSON text frames');
+      return;
+    }
+    let message;
+    try { message = JSON.parse(data.toString('utf8')); }
+    catch { this.protocolError(session, 'Invalid JSON message'); return; }
+    if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.type !== 'string') {
+      this.protocolError(session, 'Invalid message shape');
+      return;
+    }
+    if (message.type === 'input') {
+      if (typeof message.data !== 'string' || message.data.length === 0 || Buffer.byteLength(message.data) > MAX_INPUT_MESSAGE_BYTES) {
+        this.protocolError(session, 'Invalid input data');
+        return;
+      }
+      session.inputBytes += Buffer.byteLength(message.data);
+      if (session.inputBytes > MAX_INPUT_BYTES) { this.finishSession(session, 'input_limit'); return; }
+      session.pty.write(message.data);
+      return;
+    }
+    if (message.type === 'resize') {
+      const { cols, rows } = message;
+      if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 20 || cols > MAX_COLS || rows < 5 || rows > MAX_ROWS) {
+        this.protocolError(session, 'Terminal size is out of range');
+        return;
+      }
+      session.pty.resize(cols, rows);
+      return;
+    }
+    if (message.type === 'terminate') {
+      this.finishSession(session, 'client_terminated');
+      return;
+    }
+    this.protocolError(session, 'Unknown message type');
+  }
+
+  protocolError(session, message) {
+    this.sendControl(session.ws, { type: 'error', error: message });
+    session.ws.close(1008, 'Invalid terminal message');
+    this.finishSession(session, 'protocol_error');
+  }
+
+  sendControl(ws, value) {
+    const frame = jsonMessage(value);
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount + Buffer.byteLength(frame) <= MAX_WS_BUFFERED_BYTES) ws.send(frame);
+  }
+
+  finishSession(session, reason, exit = null) {
+    if (!session || session.finished) return;
+    session.finished = true;
+    for (const timer of session.timers) clearTimeout(timer);
+    if (session.pty) {
+      try { session.pty.kill(); } catch {}
+    }
+    if (this.activeSession === session) this.activeSession = null;
+    if (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING) {
+      this.sendControl(session.ws, { type: 'terminated', reason, ...(exit || {}) });
+      if (session.ws.readyState === WebSocket.OPEN) session.ws.close(1000, reason.slice(0, 120));
+    }
+    fs.rm(session.home, { recursive: true, force: true }).catch(() => {});
+  }
+
+  pingClients() {
+    for (const ws of this.wss.clients) {
+      if (ws.isAlive === false) {
+        ws.terminate();
+        if (this.activeSession && this.activeSession.ws === ws) this.finishSession(this.activeSession, 'heartbeat_timeout');
+        continue;
+      }
+      ws.isAlive = false;
+      try { ws.ping(); } catch { ws.terminate(); }
+    }
+  }
+
+  shutdown() {
+    this.shuttingDown = true;
+    clearInterval(this.heartbeat);
+    this.tickets.clear();
+    if (this.activeSession) this.finishSession(this.activeSession, 'server_shutdown');
+    for (const ws of this.wss.clients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        this.sendControl(ws, { type: 'server_shutdown' });
+        ws.close(1012, 'Service restart');
+      } else if (ws.readyState !== WebSocket.CLOSING) ws.terminate();
+    }
+    const forceClose = setTimeout(() => {
+      for (const ws of this.wss.clients) ws.terminate();
+    }, 2000);
+    forceClose.unref();
+    this.wss.close();
+  }
+}
+
+module.exports = { TerminalService };
