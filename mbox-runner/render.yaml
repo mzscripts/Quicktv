@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: mbox-runner
+    name: quicktv-mbox-runner
     runtime: docker
     plan: free
     region: singapore
