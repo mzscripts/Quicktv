@@ -171,7 +171,7 @@ export function mediaFormat(message) {
   return 'stream';
 }
 
-export function createPlayer({ video, status, playButton, createDashPlayer, errorEvent = 'error', dashEvents = {}, origin = globalThis.location?.origin, onLifecycle = () => {}, fetchImpl = globalThis.fetch }) {
+export function createPlayer({ video, status, playButton, createDashPlayer, errorEvent = 'error', dashEvents = {}, origin = globalThis.location?.origin, transport = 'legacy', workerOrigin = '', onLifecycle = () => {}, fetchImpl = globalThis.fetch }) {
   let dash = null;
   let active = false;
   let attempt = 0;
@@ -183,6 +183,7 @@ export function createPlayer({ video, status, playButton, createDashPlayer, erro
   let lastHealthReport = 0;
   let videoDecodeWarningShown = false;
   let frameCallbackId = null;
+  let sourceGeneration = 0;
 
   const setStatus = (text, tone = 'info') => {
     status.textContent = text;
@@ -433,7 +434,21 @@ export function createPlayer({ video, status, playButton, createDashPlayer, erro
   function load(message) {
     stop();
     const format = mediaFormat(message);
-    const url = relayUrl(message && message.url, origin);
+    let url = relayUrl(message && message.url, origin);
+    if (transport === 'worker' && typeof message?.worker_url === 'string') {
+      try {
+        const configured = new URL(workerOrigin);
+        const candidate = new URL(message.worker_url);
+        if (configured.protocol === 'https:' && candidate.origin === configured.origin &&
+            /^\/media\/v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\/|$)/.test(candidate.pathname)) {
+          url = candidate;
+        } else {
+          url = null;
+        }
+      } catch {
+        url = null;
+      }
+    }
     trace('capture', {
       eventType: message?.type || null,
       format,
@@ -450,7 +465,9 @@ export function createPlayer({ video, status, playButton, createDashPlayer, erro
         setStatus(`The capture link belongs to ${parsed.origin}, but this page is ${origin}. Set PLAYBACK_PUBLIC_ORIGIN to the address you open in the browser.`, 'error');
         trace('capture-rejected', { reason: 'relay-origin-mismatch', linkOrigin: parsed.origin, pageOrigin: origin });
       } else {
-        setStatus('Browser playback needs a Quicktv playback link; this capture is not relayed through Quicktv.', 'error');
+        setStatus(transport === 'worker'
+          ? 'Browser playback needs an authorized Worker or legacy Quicktv playback link.'
+          : 'Browser playback needs a Quicktv playback link; this capture is not relayed through Quicktv.', 'error');
         trace('capture-rejected', { reason: 'not-a-relay-link' });
       }
       return false;
@@ -493,5 +510,49 @@ export function createPlayer({ video, status, playButton, createDashPlayer, erro
     return true;
   }
 
-  return { load, stop, isActive: () => active };
+  function refreshWorkerSource(message) {
+    if (!active || transport !== 'worker' || typeof message?.worker_url !== 'string') return false;
+    let url;
+    try {
+      const configured = new URL(workerOrigin);
+      const candidate = new URL(message.worker_url);
+      if (configured.protocol !== 'https:' || candidate.origin !== configured.origin ||
+          !/^\/media\/v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\/|$)/.test(candidate.pathname)) return false;
+      url = candidate;
+    } catch {
+      return false;
+    }
+    const generation = ++sourceGeneration;
+    const position = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const wasPaused = video.paused;
+    const restore = () => {
+      if (!active || generation !== sourceGeneration) return;
+      if (position > 0) {
+        try { video.currentTime = position; } catch {}
+      }
+      if (!wasPaused) tryPlay();
+    };
+    if (dash) {
+      try { dash.reset(); } catch {}
+      dash = null;
+    }
+    if (formatNameForUrl(url.href) === 'dash') {
+      dash = createDashPlayer();
+      bindDashDiagnostics(dash);
+      dash.initialize(video, url.href, false);
+      video.addEventListener?.('loadedmetadata', restore, { once: true });
+    } else {
+      video.addEventListener?.('loadedmetadata', restore, { once: true });
+      video.src = url.href;
+      try { video.load?.(); } catch { return false; }
+    }
+    setStatus('Playback capability renewed; continuing at your current position.', 'info');
+    return true;
+  }
+
+  function formatNameForUrl(value) {
+    try { return new URL(value).pathname.toLowerCase().endsWith('.mpd') ? 'dash' : 'mp4'; } catch { return 'stream'; }
+  }
+
+  return { load, stop, refreshWorkerSource, isActive: () => active };
 }

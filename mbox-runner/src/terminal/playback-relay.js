@@ -12,6 +12,15 @@ const MAX_LEASE_MS = 8 * 60 * 60_000;
 const MIN_RENEW_INTERVAL_MS = 15_000;
 const MIN_TTL_MS = 30_000;
 const MAX_TTL_MS = 10 * 60_000;
+const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
+const DEFAULT_HEADER_TIMEOUT_MS = 30_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+const MIN_CONNECTION_TIMEOUT_MS = 1_000;
+const MAX_CONNECTION_TIMEOUT_MS = 60_000;
+const MIN_HEADER_TIMEOUT_MS = 1_000;
+const MAX_HEADER_TIMEOUT_MS = 120_000;
+const MIN_IDLE_TIMEOUT_MS = 5_000;
+const MAX_IDLE_TIMEOUT_MS = 10 * 60_000;
 const MAX_REVOCATIONS = 128;
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 // Direct captures are only relayed when they are one self-contained media file.
@@ -72,6 +81,28 @@ function sanitizeDiagnosticBody(value) {
 function configuredTtl(value = process.env.PLAYBACK_CAPABILITY_TTL_MS) {
   const parsed = Number.parseInt(value || '', 10);
   return Number.isInteger(parsed) && parsed >= MIN_TTL_MS && parsed <= MAX_TTL_MS ? parsed : DEFAULT_TTL_MS;
+}
+
+function configuredTimeout(value, fallback, minimum, maximum) {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isInteger(parsed) && parsed >= minimum && parsed <= maximum ? parsed : fallback;
+}
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function base64UrlBytes(bytes) {
+  return Buffer.from(bytes).toString('base64url');
+}
+
+async function workerAesKey(secret) {
+  const derived = await crypto.subtle.importKey('raw', textEncoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const material = new Uint8Array(await crypto.subtle.sign('HMAC', derived, textEncoder.encode('quicktv-worker-aes-key')));
+  return crypto.subtle.importKey('raw', material, { name: 'AES-GCM' }, false, ['encrypt']);
+}
+
+async function workerHmacKey(secret) {
+  return crypto.subtle.importKey('raw', textEncoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
 }
 
 function formatForPath(pathname) {
@@ -250,6 +281,9 @@ class PlaybackRelay {
     this.onActivity = onActivity;
     this.debug = debug;
     this.logger = logger;
+    this.connectionTimeoutMs = configuredTimeout(process.env.PLAYBACK_UPSTREAM_CONNECTION_TIMEOUT_MS, DEFAULT_CONNECTION_TIMEOUT_MS, MIN_CONNECTION_TIMEOUT_MS, MAX_CONNECTION_TIMEOUT_MS);
+    this.headerTimeoutMs = configuredTimeout(process.env.PLAYBACK_UPSTREAM_HEADER_TIMEOUT_MS, DEFAULT_HEADER_TIMEOUT_MS, MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
+    this.idleTimeoutMs = configuredTimeout(process.env.PLAYBACK_UPSTREAM_IDLE_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, MIN_IDLE_TIMEOUT_MS, MAX_IDLE_TIMEOUT_MS);
     this.records = new Map();
     this.bySession = new WeakMap();
     this.revocations = new Map();
@@ -368,6 +402,49 @@ class PlaybackRelay {
     return this.renewRecord(record);
   }
 
+  async issueWorkerCapability(capability) {
+    const secret = process.env.MEDIA_CAPABILITY_SECRET;
+    const workerUrl = process.env.MEDIA_WORKER_URL;
+    if (!secret || !workerUrl) return null;
+    const record = this.lookup(capability);
+    if (!record?.direct || record.direct.search) return null;
+    let workerOrigin;
+    try {
+      workerOrigin = new URL(workerUrl);
+      if (!['http:', 'https:'].includes(workerOrigin.protocol) || workerOrigin.username || workerOrigin.password) return null;
+    } catch {
+      return null;
+    }
+    const expiresAt = this.now() + Math.min(this.ttlMs, 10 * 60_000);
+    const payload = {
+      sid: record.eventId,
+      origin: record.direct.origin,
+      manifestPath: record.direct.pathname,
+      basePath: record.direct.pathname.slice(0, record.direct.pathname.lastIndexOf('/') + 1) || '/',
+      resourceMode: 'single',
+      scope: 'exact',
+      resources: [record.direct.pathname],
+      exp: Math.floor(expiresAt / 1000),
+      ops: ['read']
+    };
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const plain = textEncoder.encode(JSON.stringify(payload));
+    const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce },
+      await workerAesKey(secret),
+      plain
+    ));
+    const nonceText = base64UrlBytes(nonce);
+    const ciphertextText = base64UrlBytes(ciphertext);
+    const signed = textEncoder.encode(`${nonceText}.${ciphertextText}`);
+    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', await workerHmacKey(secret), signed));
+    const token = `v1.${nonceText}.${ciphertextText}.${base64UrlBytes(signature)}`;
+    return {
+      url: `${workerOrigin.origin}/media/${token}${record.direct.pathname}`,
+      expires_at: new Date(expiresAt).toISOString()
+    };
+  }
+
   renewRecord(record) {
     const now = this.now();
     const leaseDeadline = record.leaseStartedAt + MAX_LEASE_MS;
@@ -481,6 +558,23 @@ class PlaybackRelay {
       response.end();
       return;
     }
+    if (match[2] === '/worker') {
+      if (request.method !== 'POST') return this.sendError(response, 405, 'Method not allowed', { allow: 'POST' });
+      if (rawSearch || Number(request.headers['content-length'] || 0) > 0 || request.headers['transfer-encoding']) {
+        return this.sendError(response, 400, 'Worker capability issuance does not accept a request body or query string');
+      }
+      const worker = await this.issueWorkerCapability(match[1]);
+      if (!worker) return this.sendError(response, 409, 'This capture is not safely available through the Worker transport');
+      const body = JSON.stringify(worker);
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff'
+      });
+      response.end(body);
+      return;
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') return this.sendError(response, 405, 'Method not allowed', { allow: 'GET, HEAD' });
     if (Number(request.headers['content-length'] || 0) > 0 || request.headers['transfer-encoding']) return this.sendError(response, 400, 'Request bodies are not allowed');
     if (record.direct) {
@@ -507,11 +601,11 @@ class PlaybackRelay {
       protocol: record.direct.protocol, hostname: record.direct.hostname,
       port: record.direct.port || undefined, method: request.method,
       path: `${record.direct.pathname}${record.direct.search}`,
-      headers: { connection: 'close' }, timeout: 20_000, lookup: publicLookup
+      headers: { connection: 'close' }, lookup: publicLookup
     } : {
       host: '127.0.0.1', port: record.port, method: request.method,
       path: `${match[2]}${rawSearch ? `?${rawSearch}` : match[2] === record.route ? record.initialSearch : ''}`,
-      headers: { connection: 'close' }, timeout: 20_000
+      headers: { connection: 'close' }
     };
     for (const name of record.direct ? DIRECT_PASSTHROUGH_HEADERS : SIDECAR_PASSTHROUGH_HEADERS) {
       const value = request.headers[name];
@@ -527,23 +621,81 @@ class PlaybackRelay {
 
     let upstream;
     try { upstream = this.httpRequest(options); }
-    catch { release(); this.revoke(record.key, 'unavailable'); return this.sendError(response, 502, 'Playback relay unavailable'); }
-    const fail = () => {
-      release();
-      if (!response.headersSent) this.sendError(response, 502, 'Playback relay unavailable');
-      else response.destroy();
-      this.revoke(record.key, 'unavailable');
+    catch { release(); return this.sendError(response, 502, 'Playback relay unavailable'); }
+    let responseStarted = false;
+    let connectionTimer = null;
+    let headerTimer = null;
+    let idleTimer = null;
+    const clearTimers = () => {
+      if (connectionTimer) clearTimeout(connectionTimer);
+      if (headerTimer) clearTimeout(headerTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      connectionTimer = headerTimer = idleTimer = null;
     };
+    const fail = (errorCode = 'Playback relay unavailable', statusCode = 502) => {
+      if (settled) return;
+      clearTimers();
+      release();
+      if (!response.headersSent) this.sendError(response, statusCode, errorCode);
+      else response.destroy();
+    };
+    const timeoutKind = (kind) => fail(
+      kind === 'headers' ? 'The upstream did not return response headers before the timeout'
+        : kind === 'idle' ? 'The upstream media stream stopped transmitting'
+          : 'The upstream connection could not be established',
+      504
+    );
     record.requests.add(upstream);
-    upstream.setTimeout?.(20_000, () => upstream.destroy(new Error('Sidecar timeout')));
-    upstream.on('error', fail);
-    response.on('close', () => { if (!response.writableEnded) upstream.destroy(); release(); });
+    connectionTimer = setTimeout(() => {
+      if (!responseStarted) upstream.destroy(new Error('Upstream connection timeout'));
+    }, this.connectionTimeoutMs);
+    connectionTimer.unref?.();
+    headerTimer = setTimeout(() => {
+      if (!responseStarted) timeoutKind('headers');
+    }, this.headerTimeoutMs);
+    headerTimer.unref?.();
+    upstream.once('socket', (socket) => {
+      socket.once('connect', () => {
+        if (!responseStarted) {
+          if (connectionTimer) clearTimeout(connectionTimer);
+          connectionTimer = null;
+        }
+      });
+    });
+    upstream.on('error', (error) => {
+      clearTimers();
+      fail(error?.code === 'ECONNRESET' ? 'The upstream connection was reset' : 'Playback relay unavailable');
+    });
+    response.on('close', () => {
+      clearTimers();
+      if (!response.writableEnded) upstream.destroy();
+      release();
+    });
     upstream.on('response', (sidecarResponse) => {
+      responseStarted = true;
+      if (headerTimer) clearTimeout(headerTimer);
+      headerTimer = null;
+      if (connectionTimer) clearTimeout(connectionTimer);
+      connectionTimer = null;
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          sidecarResponse.destroy(new Error('Upstream idle timeout'));
+          timeoutKind('idle');
+        }, this.idleTimeoutMs);
+        idleTimer.unref?.();
+      };
+      resetIdleTimer();
+      sidecarResponse.on('data', resetIdleTimer);
+      sidecarResponse.once('end', () => {
+        clearTimers();
+      });
       if (record.direct && sidecarResponse.statusCode >= 300 && sidecarResponse.statusCode < 400) {
         let redirectHost = null;
         try { redirectHost = new URL(sidecarResponse.headers.location).host; } catch {}
         this.logDiagnostic('redirect_blocked', record, { status: sidecarResponse.statusCode, redirectHost });
         sidecarResponse.resume?.();
+        clearTimers();
         release();
         this.sendError(response, 502, 'The selected direct stream redirected upstream; Quicktv cannot safely preserve that redirect through this capability.');
         return;
@@ -569,7 +721,7 @@ class PlaybackRelay {
             release();
           } catch { fail(); }
         });
-        sidecarResponse.on('error', fail);
+        sidecarResponse.on('error', () => fail('The upstream media stream failed'));
         return;
       }
 
@@ -584,6 +736,7 @@ class PlaybackRelay {
       if ([206, 416].includes(statusCode) && (!validContentRange(contentRange, statusCode) ||
         contentLength !== undefined && !contentLengthIsValid)) {
         sidecarResponse.resume?.();
+        clearTimers();
         release();
         this.sendError(response, 502, 'The upstream returned invalid byte-range metadata');
         return;
@@ -602,7 +755,9 @@ class PlaybackRelay {
       }
       if (contentLengthIsValid) headers['content-length'] = contentLength;
       if ([206, 416].includes(statusCode)) headers['content-range'] = contentRange;
-      headers['cache-control'] = 'private, no-store';
+      headers['cache-control'] = typeof sidecarResponse.headers['cache-control'] === 'string'
+        ? sidecarResponse.headers['cache-control']
+        : 'private, no-store';
       if ([401, 403].includes(sidecarResponse.statusCode)) headers['x-quicktv-playback-error'] = 'upstream_authorization';
       else if (record.direct && [404, 410, 419].includes(sidecarResponse.statusCode)) headers['x-quicktv-playback-error'] = 'upstream_expired';
       const location = sidecarResponse.headers.location;

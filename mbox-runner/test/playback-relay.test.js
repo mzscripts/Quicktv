@@ -399,7 +399,7 @@ test('sidecar errors become 502 responses and client disconnects abort upstream 
   failed.requests[0].emit('error', new Error('sidecar connection refused'));
   assert.equal(failure.response.status, 502);
   assert.match(await failure.body, /Playback relay unavailable/);
-  assert.equal(failed.relay.records.size, 0);
+  assert.ok(failed.relay.lookup(new URL(failed.link.url).pathname.split('/')[2]), 'an isolated upstream failure must not revoke the capability');
 
   const disconnected = setup();
   const result = await fetchThrough(disconnected.relay, disconnected.link.url);
@@ -454,6 +454,35 @@ test('a direct public MP4 capture becomes one single-file capability with no ope
 
   relay.revokeSession(session);
   assert.equal((await fetchThrough(relay, link.url)).response.status, 410);
+});
+
+test('Worker issuance is stateless for unsigned direct files and refuses signed or sidecar sources', async () => {
+  const previousSecret = process.env.MEDIA_CAPABILITY_SECRET;
+  const previousWorker = process.env.MEDIA_WORKER_URL;
+  process.env.MEDIA_CAPABILITY_SECRET = 'test-worker-secret';
+  process.env.MEDIA_WORKER_URL = 'https://worker.example';
+  try {
+    const relay = new PlaybackRelay({ origin: 'http://localhost:3000' });
+    const session = { finished: false };
+    const plain = relay.registerDirect(session, 'https://cdn.example/movie.mp4');
+    assert.ok(plain);
+    const issued = await relay.issueWorkerCapability(new URL(plain.url).pathname.split('/')[2]);
+    assert.ok(issued);
+    assert.match(issued.url, /^https:\/\/worker\.example\/media\/v1\./);
+
+    const signed = relay.registerDirect(session, 'https://cdn.example/movie.mp4?token=private');
+    assert.ok(signed);
+    assert.equal(await relay.issueWorkerCapability(new URL(signed.url).pathname.split('/')[2]), null);
+
+    const sidecar = relay.register(session, 'http://127.0.0.1:34545/https/cdn.example/movie.mpd');
+    assert.ok(sidecar);
+    assert.equal(await relay.issueWorkerCapability(new URL(sidecar.url).pathname.split('/')[2]), null);
+  } finally {
+    if (previousSecret === undefined) delete process.env.MEDIA_CAPABILITY_SECRET;
+    else process.env.MEDIA_CAPABILITY_SECRET = previousSecret;
+    if (previousWorker === undefined) delete process.env.MEDIA_WORKER_URL;
+    else process.env.MEDIA_WORKER_URL = previousWorker;
+  }
 });
 
 test('direct capabilities refuse manifests, local targets and credentials', () => {

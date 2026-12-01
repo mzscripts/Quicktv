@@ -26,11 +26,26 @@ async function serveStatic(pathname, response) {
   if (!entry) return false;
   const filename = path.join(__dirname, '..', 'public', entry[0]);
   try {
-    const body = await fs.readFile(filename);
+    let body = await fs.readFile(filename);
+    let workerConnectOrigin = '';
+    if (pathname === '/') {
+      const transport = process.env.VITE_PLAYBACK_TRANSPORT === 'worker' ? 'worker' : 'legacy';
+      const workerUrl = typeof process.env.VITE_MEDIA_WORKER_URL === 'string' ? process.env.VITE_MEDIA_WORKER_URL : '';
+      let workerOrigin = '';
+      try {
+        const parsed = new URL(workerUrl);
+        if (['http:', 'https:'].includes(parsed.protocol)) workerOrigin = parsed.origin;
+      } catch {}
+      workerConnectOrigin = workerOrigin ? ` ${workerOrigin}` : '';
+      const html = body.toString('utf8')
+        .replace(/<meta name="quicktv-playback-transport" content="[^"]*">/, `<meta name="quicktv-playback-transport" content="${transport}">`)
+        .replace(/<meta name="quicktv-media-worker-url" content="[^"]*">/, `<meta name="quicktv-media-worker-url" content="${workerUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}">`);
+      body = Buffer.from(html);
+    }
     response.writeHead(200, {
       'content-type': entry[1], 'content-length': body.length, 'cache-control': 'no-cache',
       'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
-      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'",
+      'content-security-policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:${workerConnectOrigin}; img-src 'self' data:; media-src 'self' blob: ${workerConnectOrigin}; base-uri 'none'; frame-ancestors 'none'`,
       'permissions-policy': 'camera=(), microphone=(), geolocation=()'
     });
     response.end(body);

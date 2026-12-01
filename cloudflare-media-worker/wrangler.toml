@@ -1,0 +1,8 @@
+name = "quicktv"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Set MEDIA_CAPABILITY_SECRET and UPSTREAM_ALLOWED_ORIGINS as secrets/variables.
+# UPSTREAM_AUTHORIZATION is optional and must be kept as a secret.
+# Set CORS_ALLOWED_ORIGIN to the exact Quicktv page origin.

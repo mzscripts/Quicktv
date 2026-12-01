@@ -37,7 +37,7 @@ function fakeDash() {
   };
 }
 
-async function harness({ createDashPlayer, fetchImpl = async () => ({ ok: false, status: 404, headers: { get: () => null } }), dashEvents } = {}) {
+async function harness({ createDashPlayer, fetchImpl = async () => ({ ok: false, status: 404, headers: { get: () => null } }), dashEvents, transport = 'legacy', workerOrigin = '' } = {}) {
   const { createPlayer } = await import(pathToFileURL(require.resolve('../frontend/player.mjs')));
   const video = fakeVideo();
   const status = { textContent: '' };
@@ -46,7 +46,7 @@ async function harness({ createDashPlayer, fetchImpl = async () => ({ ok: false,
   const player = createPlayer({
     video, status, playButton, origin: ORIGIN,
     createDashPlayer: createDashPlayer || (() => { const dash = fakeDash(); dashes.push(dash); return dash; }),
-    fetchImpl, dashEvents
+    fetchImpl, dashEvents, transport, workerOrigin
   });
   return { player, video, status, playButton, dashes };
 }
@@ -312,4 +312,23 @@ test('relayed manifests and segments keep browser-usable content types and revok
   const revoked = sink();
   await relay.handle(request(link.url), revoked);
   assert.equal(revoked.status, 410);
+});
+
+test('Worker source renewal preserves active playback position', async () => {
+  const { player, video, status } = await harness({
+    transport: 'worker',
+    workerOrigin: 'https://worker.example'
+  });
+  const legacyUrl = `${ORIGIN}/playback/${CAPABILITY}/h265/movie.mp4`;
+  assert.equal(player.load({ event_id: 'renew', url: legacyUrl, format: 'mp4', worker_url: 'https://worker.example/media/v1.old.resource/movie.mp4' }), true);
+  video.currentTime = 42;
+  video.paused = false;
+  assert.equal(player.refreshWorkerSource({
+    worker_url: 'https://worker.example/media/v1.new.resource/movie.mp4'
+  }), true);
+  assert.equal(video.src, 'https://worker.example/media/v1.new.resource/movie.mp4');
+  video.dispatch('loadedmetadata');
+  assert.equal(video.currentTime, 42);
+  player.stop();
+  assert.equal(player.isActive(), false);
 });

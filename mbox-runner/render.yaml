@@ -16,3 +16,23 @@ services:
         sync: false
       - key: RUNNER_DIAGNOSTICS
         value: "1"
+      - key: RUNNER_DIAGNOSTICS_INTERVAL_MS
+        value: "15000"
+      - key: RUNNER_MEMORY_WARNING_THRESHOLD_PERCENT
+        value: "80"
+      - key: PLAYBACK_UPSTREAM_CONNECTION_TIMEOUT_MS
+        value: "10000"
+      - key: PLAYBACK_UPSTREAM_HEADER_TIMEOUT_MS
+        value: "30000"
+      - key: PLAYBACK_UPSTREAM_IDLE_TIMEOUT_MS
+        value: "90000"
+      - key: MEDIA_WORKER_URL
+        sync: false
+      - key: MEDIA_CAPABILITY_SECRET
+        sync: false
+      - key: VITE_PLAYBACK_TRANSPORT
+        value: "legacy"
+      - key: VITE_MEDIA_WORKER_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGIN
+        sync: false

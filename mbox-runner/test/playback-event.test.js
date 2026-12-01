@@ -70,7 +70,7 @@ test('StreamRelay candidates become host links without exposing loopback URL or 
   assert.ok(expiresIn > 2 * 60_000 && expiresIn <= 3 * 60_000, 'short capability expiry is renewed only through the owning terminal session');
 });
 
-test('terminal session cleanup stops its process monitor without revoking playback', (t) => {
+test('terminal session cleanup stops its process monitor and revokes playback capabilities', (t) => {
   const service = new TerminalService();
   t.after(() => service.shutdown());
   let stopped = false;
@@ -82,6 +82,6 @@ test('terminal session cleanup stops its process monitor without revoking playba
   service.finishSession(target, 'test_cleanup');
   assert.equal(stopped, true);
   assert.equal(service.activeSession, null);
-  assert.equal(service.playbackRelay.records.size, 1);
-  assert.ok(service.playbackRelay.lookup(new URL(link.url).pathname.split('/')[2]));
+  assert.equal(service.playbackRelay.records.size, 0);
+  assert.equal(service.playbackRelay.lookup(new URL(link.url).pathname.split('/')[2]), null);
 });

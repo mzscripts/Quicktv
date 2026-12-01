@@ -72,6 +72,14 @@ class TerminalService {
     this.shuttingDown = false;
     this.diagnosticsInProgress = false;
     this.lastMemoryWarningAt = 0;
+    const diagnosticsInterval = Number.parseInt(process.env.RUNNER_DIAGNOSTICS_INTERVAL_MS || '', 10);
+    this.diagnosticsIntervalMs = Number.isInteger(diagnosticsInterval) && diagnosticsInterval >= 5_000
+      ? Math.min(diagnosticsInterval, 60 * 60_000)
+      : DIAGNOSTICS_INTERVAL_MS;
+    const memoryWarningThreshold = Number.parseInt(process.env.RUNNER_MEMORY_WARNING_THRESHOLD_PERCENT || '', 10);
+    this.memoryWarningThresholdPercent = Number.isInteger(memoryWarningThreshold) && memoryWarningThreshold >= 50 && memoryWarningThreshold <= 99
+      ? memoryWarningThreshold
+      : MEMORY_WARNING_THRESHOLD_PERCENT;
     this.vlcMonitor = new VlcProcessMonitor();
     this.playbackRelay = new PlaybackRelay({
       onActivity: (session) => {
@@ -91,7 +99,7 @@ class TerminalService {
         this.logDiagnostics().catch((error) => {
           process.stderr.write(`[runner-diagnostics] snapshot_failed ${JSON.stringify({ code: error.code || error.name || 'unknown' })}\n`);
         });
-      }, DIAGNOSTICS_INTERVAL_MS)
+      }, this.diagnosticsIntervalMs)
       : null;
     this.diagnosticsTimer?.unref();
   }
@@ -456,6 +464,7 @@ class TerminalService {
   finishSession(session, reason, exit = null) {
     if (!session || session.finished) return;
     session.finished = true;
+    this.playbackRelay.revokeSession(session);
     if (process.env.RUNNER_DIAGNOSTICS === '1') {
       process.stdout.write(`[runner-diagnostics] terminal_session_end ${JSON.stringify({
         reason, durationMs: Date.now() - session.startedAt, exitCode: exit?.exitCode ?? null, signal: exit?.signal ?? null
@@ -582,7 +591,7 @@ class TerminalService {
 
       const usage = processes.cgroupMemory.usagePercent;
       const now = Date.now();
-      if (usage !== null && usage >= MEMORY_WARNING_THRESHOLD_PERCENT &&
+      if (usage !== null && usage >= this.memoryWarningThresholdPercent &&
           now - this.lastMemoryWarningAt >= MEMORY_WARNING_INTERVAL_MS) {
         this.lastMemoryWarningAt = now;
         process.stderr.write(`[runner-warning] memory_pressure ${JSON.stringify({

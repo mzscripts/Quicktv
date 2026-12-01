@@ -20,10 +20,17 @@ const downloadsSection = document.querySelector('#downloads-section');
 const downloadsLocation = document.querySelector('#downloads-location');
 const downloadsStatus = document.querySelector('#downloads-status');
 const downloadsList = document.querySelector('#downloads-list');
+const transportMeta = document.querySelector('meta[name="quicktv-playback-transport"]');
+const workerMeta = document.querySelector('meta[name="quicktv-media-worker-url"]');
+const playbackTransport = String(window.__QUICKTV_CONFIG__?.playbackTransport || transportMeta?.content || 'legacy').toLowerCase() === 'worker'
+  ? 'worker' : 'legacy';
+const mediaWorkerUrl = String(window.__QUICKTV_CONFIG__?.mediaWorkerUrl || workerMeta?.content || '');
 
 const player = createPlayer({
   video: playerVideo, status: playerStatus, playButton: playerPlay,
   createDashPlayer: () => dashjs.MediaPlayer().create(),
+  transport: playbackTransport,
+  workerOrigin: mediaWorkerUrl,
   errorEvent: dashjs.MediaPlayer.events.ERROR,
   dashEvents: {
     error: dashjs.MediaPlayer.events.ERROR,
@@ -72,6 +79,22 @@ function playbackLease(eventId, active) {
       }
       const lease = await response.json();
       updatePlaybackExpiry(eventId, lease.expires_at);
+      if (playbackTransport === 'worker') {
+        try {
+          const workerResponse = await fetch(`${capabilityPath}/worker`, { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+          if (workerResponse.ok) {
+            const worker = await workerResponse.json();
+            if (typeof worker.url === 'string') {
+              const saved = JSON.parse(sessionStorage.getItem('quicktv.active-playback') || 'null');
+              if (saved?.event_id === eventId) {
+                saved.worker_url = worker.url;
+                sessionStorage.setItem('quicktv.active-playback', JSON.stringify(saved));
+                player.refreshWorkerSource(saved);
+              }
+            }
+          }
+        } catch {}
+      }
       playbackLeaseTimers.set(eventId, setTimeout(renew, 60_000));
     } catch {
       if (playbackCapabilities.get(eventId) !== capabilityPath || playbackEvent !== eventId) return;
@@ -287,17 +310,30 @@ function startPlayback(message) {
   playerSection.hidden = false;
   const capability = typeof message.url === 'string' ? message.url.match(/^https?:\/\/[^/]+(\/playback\/[A-Za-z0-9_-]{43})\//) : null;
   if (message.event_id && capability) playbackCapabilities.set(message.event_id, capability[1]);
-  const started = player.load(message);
-  playbackEvent = started ? message.event_id : null;
-  if (started) {
-    try { sessionStorage.setItem('quicktv.active-playback', JSON.stringify(message)); } catch {}
-  } else if (message.event_id) {
-    playbackCapabilities.delete(message.event_id);
-    try { sessionStorage.removeItem('quicktv.active-playback'); } catch {}
-  }
-  console.debug('[quicktv-playback] player-section', {
-    visible: !playerSection.hidden, format: message.format || null, source: message.source || null, started
-  });
+  const start = async () => {
+    let playableMessage = message;
+    if (playbackTransport === 'worker' && capability) {
+      try {
+        const response = await fetch(`${capability[1]}/worker`, { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+        if (response.ok) {
+          const issued = await response.json();
+          if (typeof issued.url === 'string') playableMessage = { ...message, worker_url: issued.url };
+        }
+      } catch {}
+    }
+    const started = player.load(playableMessage);
+    playbackEvent = started ? playableMessage.event_id : null;
+    if (started) {
+      try { sessionStorage.setItem('quicktv.active-playback', JSON.stringify(playableMessage)); } catch {}
+    } else if (playableMessage.event_id) {
+      playbackCapabilities.delete(playableMessage.event_id);
+      try { sessionStorage.removeItem('quicktv.active-playback'); } catch {}
+    }
+    console.debug('[quicktv-playback] player-section', {
+      visible: !playerSection.hidden, format: playableMessage.format || null, source: playableMessage.source || null, started
+    });
+  };
+  start().catch(() => {});
 }
 
 function appendUnavailable(message) {
