@@ -25,7 +25,7 @@ test('static xterm application assets are served with restrictive headers and tr
   assert.equal(await serveStatic('/src/server.js', response), false);
 });
 
-test('browser auto-connects without bearer token UI or token handling', async () => {
+test('browser auto-connects without user-entered terminal credentials', async () => {
   const source = await fs.readFile(require.resolve('../frontend/app.js'), 'utf8');
   assert.match(source, /from '@xterm\/xterm'/);
   assert.match(source, /from '@xterm\/addon-fit'/);
@@ -35,7 +35,8 @@ test('browser auto-connects without bearer token UI or token handling', async ()
   assert.match(source, /fetch\('\/api\/terminal\/ticket'/);
   assert.match(source, /scheduleReconnect\(\)/);
   assert.match(source, /connect\(\);\s*$/);
-  assert.doesNotMatch(source, /authorization\s*:/i);
+  assert.match(source, /downloadToken/);
+  assert.match(source, /authorization:\s*`Bearer \$\{token\}`/);
   assert.doesNotMatch(source, /RUNNER_TEST_TOKEN|tokenInput|#token/);
   assert.match(source, /type: 'input', data/);
   assert.match(source, /type: 'resize', cols, rows/);
@@ -58,7 +59,8 @@ test('browser auto-connects without bearer token UI or token handling', async ()
   assert.match(consoleSource, /launchMoviebox\(\);\s*$/);
   assert.doesNotMatch(consoleSource, /Authenticated terminal ready\. Type help/);
   const bundle = await fs.readFile(require.resolve('../public/assets/app.js'), 'utf8');
-  assert.doesNotMatch(bundle, /RUNNER_TEST_TOKEN|authorization\s*:/i);
+  assert.match(bundle, /downloadToken/);
+  assert.doesNotMatch(bundle, /RUNNER_TEST_TOKEN|tokenInput|#token/);
 });
 
 test('playback panel safely opens and copies exact URLs and retains multiple events', async () => {

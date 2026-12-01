@@ -2,10 +2,16 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { once } = require('node:events');
 const { WebSocket } = require('ws');
 const { createRunnerServer } = require('../src/server');
+const {
+  activeDownloadTimeoutDelay,
+  downloadStorageLimit
+} = require('../src/services/terminal');
 
 const TOKEN = 'test-token-for-terminal-integration';
 let app;
@@ -44,7 +50,7 @@ async function connect(ticket) {
   await once(ws, 'open');
   const ready = waitMessage(ws, (message) => message.type === 'ready');
   ws.send(JSON.stringify({ type: 'auth', ticket }));
-  await ready;
+  ws.readyMessage = await ready;
   return ws;
 }
 
@@ -68,6 +74,18 @@ function waitMessage(ws, predicate, timeoutMs = 5000) {
 function waitClose(ws) {
   return once(ws, 'close');
 }
+
+test('download storage limits preserve a reserve and active downloads extend the session lease', () => {
+  const gibibyte = 1024 ** 3;
+  const now = Date.now();
+  assert.equal(downloadStorageLimit(20 * gibibyte), 7 * gibibyte);
+  assert.equal(downloadStorageLimit(512 * 1024 ** 2), 256 * 1024 ** 2);
+  assert.equal(downloadStorageLimit(100 * 1024 ** 2), 0);
+  assert.equal(activeDownloadTimeoutDelay({
+    downloadStartedAt: now - 60_000,
+    downloadLeaseUntil: now + 30_000
+  }, now), 30_000);
+});
 
 test('open-access mode issues a ticket without a runner token', async () => {
   const { response, body } = await issueTicket(null);
@@ -124,6 +142,22 @@ test('ticket is redeemed once and starts only the fixed terminal console', async
 
   const ws = await connect(body.ticket);
   assert.equal(app.terminal.activeSession.pty.cols, 80);
+  assert.match(ws.readyMessage.downloadDirectory, /\/Downloads\/MovieBox-TUI$/);
+  assert.equal(ws.readyMessage.downloadStorageLimitBytes, app.terminal.activeSession.downloadStorageLimitBytes);
+  assert.equal(ws.readyMessage.downloadToken.length, 43);
+  const downloadAccess = await fetch(`${baseUrl}/api/downloads/access`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${ws.readyMessage.downloadToken}` }
+  });
+  assert.equal(downloadAccess.status, 204);
+  assert.match(downloadAccess.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
+  const downloadListing = await fetch(`${baseUrl}/api/downloads`, {
+    headers: { cookie: downloadAccess.headers.get('set-cookie').split(';', 1)[0] }
+  });
+  assert.equal(downloadListing.status, 200);
+  assert.equal((await downloadListing.json()).directory, ws.readyMessage.downloadDirectory);
+  const incompleteFile = path.join(ws.readyMessage.downloadDirectory, 'cancelled-movie.mp4.part');
+  await fs.writeFile(incompleteFile, 'partial download');
   const second = new WebSocket(wsUrl);
   await once(second, 'open');
   second.send(JSON.stringify({ type: 'auth', ticket: body.ticket }));
@@ -143,8 +177,13 @@ test('ticket is redeemed once and starts only the fixed terminal console', async
   ws.send(JSON.stringify({ type: 'terminate' }));
   assert.equal((await terminated).reason, 'client_terminated');
   await waitClose(ws);
+  const endedDownloads = await fetch(`${baseUrl}/api/downloads`, {
+    headers: { cookie: downloadAccess.headers.get('set-cookie').split(';', 1)[0] }
+  });
+  assert.equal(endedDownloads.status, 410);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(app.terminal.activeSession, null);
+  await assert.rejects(fs.stat(incompleteFile), { code: 'ENOENT' });
 });
 
 test('simultaneous authenticated reconnects can create only one PTY session', async () => {

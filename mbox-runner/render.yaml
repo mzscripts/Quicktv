@@ -14,3 +14,5 @@ services:
         value: "true"
       - key: PLAYBACK_PUBLIC_ORIGIN
         sync: false
+      - key: RUNNER_DIAGNOSTICS
+        value: "1"

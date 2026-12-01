@@ -26,6 +26,12 @@
       <button id="player-stop" class="secondary" type="button">Stop playback</button>
       <button id="player-play" class="player-play" type="button" hidden>Play</button>
     </section>
+    <section class="downloads-section" id="downloads-section" aria-labelledby="downloads-title" hidden>
+      <div class="section-heading"><div><p class="eyebrow">MOVIEBOX DOWNLOADS</p><h2 id="downloads-title">Session files</h2></div></div>
+      <p id="downloads-location" class="downloads-note"></p>
+      <p id="downloads-status" class="downloads-status" role="status" aria-live="polite"></p>
+      <ul id="downloads-list" class="downloads-list"></ul>
+    </section>
     <section class="playback-section" aria-labelledby="playback-title">
       <div class="section-heading"><div><p class="eyebrow">CAPTURED FROM VLC</p><h2 id="playback-title">Playback URLs</h2></div><span id="playback-count" class="count">0</span></div>
       <p id="empty" class="empty">No playback URLs captured in this session yet.</p>

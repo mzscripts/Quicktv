@@ -40,6 +40,7 @@ test('launcher uses the pinned executable, no arguments, isolated config and no 
   assert.equal(options.env.MOVIEBOX_CONFIG_DIR, path.join(home, '.config', 'moviebox-tui'));
   const config = JSON.parse(await fs.readFile(path.join(options.env.MOVIEBOX_CONFIG_DIR, 'config.json'), 'utf8'));
   assert.equal(config.auto_update, false);
+  assert.equal(config.download_dir, path.join(home, 'Downloads', 'MovieBox-TUI'));
   assert.equal(await fs.readFile(path.join(home, '.config', 'vlc', 'vlcrc'), 'utf8'), 'intf=dummy\nvout=dummy\naout=dummy\n');
 
   child.emit('spawn');

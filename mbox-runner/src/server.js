@@ -93,7 +93,8 @@ function createRunnerServer({ openAccessMode = OPEN_ACCESS_MODE } = {}) {
   try { url = new URL(request.url, 'http://localhost'); }
   catch { send(response, 400, { error: 'Bad request' }); return; }
   // Playback paths contain temporary bearer capabilities; never put them in logs.
-  const loggedPath = url.pathname.startsWith('/playback/') ? '/playback/[capability]' : url.pathname;
+  const loggedPath = url.pathname.startsWith('/playback/') ? '/playback/[capability]'
+    : url.pathname.startsWith('/api/downloads') ? '/api/downloads' : url.pathname;
   response.on('finish', () => process.stdout.write(`${request.method} ${loggedPath} ${response.statusCode} ${Date.now() - started}ms\n`));
 
   try {
@@ -103,6 +104,10 @@ function createRunnerServer({ openAccessMode = OPEN_ACCESS_MODE } = {}) {
     }
     if (url.pathname.startsWith('/playback/')) {
       await terminal.handlePlaybackRequest(request, response);
+      return;
+    }
+    if (url.pathname.startsWith('/api/downloads')) {
+      await terminal.handleDownloadsRequest(request, response, url.pathname);
       return;
     }
     if (request.method === 'GET' && await serveStatic(url.pathname, response)) return;

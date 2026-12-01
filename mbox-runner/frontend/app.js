@@ -16,6 +16,10 @@ const playerStatus = document.querySelector('#player-status');
 const playerPlay = document.querySelector('#player-play');
 const playerStop = document.querySelector('#player-stop');
 const movieboxRetry = document.querySelector('#moviebox-retry');
+const downloadsSection = document.querySelector('#downloads-section');
+const downloadsLocation = document.querySelector('#downloads-location');
+const downloadsStatus = document.querySelector('#downloads-status');
+const downloadsList = document.querySelector('#downloads-list');
 
 const player = createPlayer({
   video: playerVideo, status: playerStatus, playButton: playerPlay,
@@ -126,6 +130,8 @@ let resizeTimer = null;
 let fitFrame = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
+let downloadPollTimer = null;
+let downloadToken = null;
 
 function setState(nextState, message) {
   state = nextState;
@@ -135,12 +141,138 @@ function setState(nextState, message) {
 
 function clearSessionState({ clearTerminal = true } = {}) {
   sessionReady = false;
+  clearDownloadState();
   inputQueue = [];
   queuedInputBytes = 0;
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   term.options.disableStdin = true;
   if (clearTerminal) term.clear();
+}
+
+function clearDownloadState() {
+  if (downloadPollTimer) clearInterval(downloadPollTimer);
+  downloadPollTimer = null;
+  downloadToken = null;
+  downloadsSection.hidden = true;
+  downloadsLocation.textContent = '';
+  downloadsStatus.textContent = '';
+  downloadsList.replaceChildren();
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return 'unknown size';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+async function discardDownload(id) {
+  const token = downloadToken;
+  const generationId = generation;
+  if (!token) return;
+  try {
+    const response = await fetch(`/api/downloads/files/${encodeURIComponent(id)}`, {
+      method: 'DELETE', credentials: 'same-origin', cache: 'no-store'
+    });
+    if (generationId !== generation || downloadToken !== token) return;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    await refreshDownloads(generationId, token);
+  } catch {
+    if (generationId !== generation || downloadToken !== token) return;
+    downloadsStatus.dataset.tone = 'error';
+    downloadsStatus.textContent = 'Could not discard the paused download. It may still be active; stop it in MovieBox and retry.';
+  }
+}
+
+function renderDownloads(files) {
+  downloadsList.replaceChildren();
+  if (!files.length) {
+    const emptyItem = document.createElement('li');
+    emptyItem.className = 'downloads-status';
+    emptyItem.textContent = 'No MovieBox downloads in this session. Press d on a stream in MovieBox Details to request a download.';
+    downloadsList.append(emptyItem);
+    return;
+  }
+  for (const file of files) {
+    const item = document.createElement('li');
+    item.className = 'download-item';
+    const label = document.createElement('span');
+    label.textContent = file.name;
+    item.append(label);
+    if (file.complete) {
+      const link = document.createElement('a');
+      link.href = `/api/downloads/files/${encodeURIComponent(file.id)}`;
+      link.textContent = `Save to device (${formatBytes(file.bytes)})`;
+      item.append(link);
+    } else {
+      const progress = document.createElement('span');
+      const total = Number.isFinite(file.totalBytes) && file.totalBytes > 0 ? file.totalBytes : null;
+      progress.textContent = `${file.active ? 'Downloading' : 'Paused'}: ${formatBytes(file.downloadedBytes)}${total ? ` / ${formatBytes(total)}` : ''}`;
+      item.append(progress);
+      if (!file.active) {
+        const discard = document.createElement('button');
+        discard.className = 'secondary';
+        discard.type = 'button';
+        discard.textContent = 'Discard partial';
+        discard.addEventListener('click', () => discardDownload(file.id));
+        item.append(discard);
+      }
+      if (total) {
+        const bar = document.createElement('progress');
+        bar.className = 'download-progress';
+        bar.max = total;
+        bar.value = Math.min(file.downloadedBytes, total);
+        item.append(bar);
+      }
+    }
+    downloadsList.append(item);
+  }
+}
+
+async function refreshDownloads(generationId, token) {
+  if (generationId !== generation || downloadToken !== token) return;
+  try {
+    const response = await fetch('/api/downloads', { credentials: 'same-origin', cache: 'no-store' });
+    if (generationId !== generation || downloadToken !== token) return;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const result = await response.json();
+    renderDownloads(Array.isArray(result.files) ? result.files : []);
+    const freeSpace = result.freeBytes === null ? '' : ` Available filesystem space: ${formatBytes(result.freeBytes)}.`;
+    const storageLimit = Number.isFinite(result.storageLimitBytes)
+      ? ` Session download storage limit: ${formatBytes(result.storageLimitBytes)}. The temporary session ends if that limit is exceeded.` : '';
+    downloadsStatus.dataset.tone = result.truncated ? 'warn' : 'info';
+    downloadsStatus.textContent = `${result.truncated ? 'Showing the first 512 files.' : 'Completed files can be saved directly to your device.'}${freeSpace}${storageLimit} Use x or X in MovieBox to pause/cancel a download; discard it here once its partial file is marked paused. Any remaining incomplete files are removed when this terminal session ends.`;
+  } catch {
+    if (generationId !== generation || downloadToken !== token) return;
+    downloadsStatus.dataset.tone = 'error';
+    downloadsStatus.textContent = 'Download status is temporarily unavailable; retrying.';
+  }
+}
+
+async function setupDownloads(message, generationId) {
+  if (typeof message.downloadToken !== 'string' || typeof message.downloadDirectory !== 'string') return;
+  const token = message.downloadToken;
+  downloadToken = token;
+  downloadsSection.hidden = false;
+  downloadsLocation.textContent = `Destination: ${message.downloadDirectory}. This session directory is temporary and is deleted when the terminal session ends or the Render instance restarts. Browser playback streams through Quicktv and does not create a full movie file.`;
+  downloadsStatus.textContent = 'Preparing secure download access…';
+  try {
+    const response = await fetch('/api/downloads/access', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    if (generationId !== generation || downloadToken !== token) return;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    await refreshDownloads(generationId, token);
+    if (downloadPollTimer) clearInterval(downloadPollTimer);
+    downloadPollTimer = setInterval(() => refreshDownloads(generationId, token), 5000);
+  } catch {
+    if (generationId !== generation || downloadToken !== token) return;
+    downloadsStatus.dataset.tone = 'error';
+    downloadsStatus.textContent = 'Could not authorize secure downloads for this terminal session.';
+  }
 }
 
 function appendPlayback(message) {
@@ -320,6 +452,7 @@ function handleServerMessage(event, connectionGeneration) {
     term.options.disableStdin = false;
     setState('connected', 'Terminal connected');
     reconnectAttempt = 0;
+    setupDownloads(message, connectionGeneration);
     fitTerminal();
     sendResize();
   } else if (message.type === 'output' && typeof message.data === 'string') {
@@ -349,7 +482,10 @@ function handleServerMessage(event, connectionGeneration) {
     }
 
   } else if (message.type === 'terminated') {
-    cleanupConnection({ nextState: 'terminated', message: `Session ended (${message.reason || 'terminated'}).` });
+    const endMessage = message.reason === 'download_storage_limit'
+      ? 'Session ended: the temporary download storage limit was exceeded; session files were removed. Reconnect to continue.'
+      : `Session ended (${message.reason || 'terminated'}).`;
+    cleanupConnection({ nextState: 'terminated', message: endMessage });
   } else if (message.type === 'error') {
     setState('error', typeof message.error === 'string' ? message.error : 'Terminal protocol error.');
   }

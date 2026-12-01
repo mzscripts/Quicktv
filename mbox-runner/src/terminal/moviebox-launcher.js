@@ -22,11 +22,12 @@ function movieboxEnvironment(baseEnv = process.env) {
   };
 }
 
-async function prepareConfig(configDir) {
+async function prepareConfig(configDir, downloadDir) {
   await fs.mkdir(configDir, { recursive: true, mode: 0o700 });
   const configFile = path.join(configDir, 'config.json');
   try {
-    await fs.writeFile(configFile, '{\n  "auto_update": false\n}\n', { flag: 'wx', mode: 0o600 });
+    const config = { auto_update: false, download_dir: downloadDir };
+    await fs.writeFile(configFile, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
   }
@@ -50,8 +51,10 @@ async function runMoviebox({
   onStarted = () => {}
 } = {}) {
   const env = movieboxEnvironment(baseEnv);
-  await prepareConfig(env.MOVIEBOX_CONFIG_DIR);
+  const downloadDir = path.join(env.HOME, 'Downloads', 'MovieBox-TUI');
+  await prepareConfig(env.MOVIEBOX_CONFIG_DIR, downloadDir);
   await prepareHeadlessVlc(env.HOME);
+  await fs.mkdir(downloadDir, { recursive: true, mode: 0o700 });
 
   return new Promise((resolve) => {
     let child;

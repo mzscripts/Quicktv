@@ -8,6 +8,8 @@ const pty = require('node-pty');
 const { WebSocket, WebSocketServer } = require('ws');
 const { VlcProcessMonitor } = require('../terminal/vlc-process-monitor');
 const { PlaybackRelay } = require('../terminal/playback-relay');
+const { collectProcessSnapshot, scanDownloadDirectory } = require('./resource-diagnostics');
+const { DownloadManager } = require('./downloads');
 
 const TICKET_TTL_MS = 30_000;
 const MAX_TICKETS = 32;
@@ -18,6 +20,12 @@ const SESSION_TIMEOUT_MS = 10 * 60_000;
 const PLAYBACK_LEASE_MAX_MS = 8 * 60 * 60_000;
 const IDLE_TIMEOUT_MS = 2 * 60_000;
 const HEARTBEAT_MS = 30_000;
+const DIAGNOSTICS_INTERVAL_MS = 15_000;
+const MEMORY_WARNING_INTERVAL_MS = 60_000;
+const MEMORY_WARNING_THRESHOLD_PERCENT = 80;
+const DOWNLOAD_STORAGE_CHECK_MS = 5_000;
+const DEFAULT_SESSION_DOWNLOAD_LIMIT_BYTES = 7 * 1024 * 1024 * 1024;
+const DOWNLOAD_STORAGE_RESERVE_BYTES = 256 * 1024 * 1024;
 const MAX_INPUT_BYTES = 64 * 1024;
 const MAX_WS_BUFFERED_BYTES = 64 * 1024;
 const MAX_OUTPUT_FRAME_BYTES = 16 * 1024;
@@ -30,6 +38,20 @@ function activePlaybackTimeoutDelay(session, now = Date.now()) {
   const playbackLimit = session.playbackStartedAt && session.playbackStartedAt + PLAYBACK_LEASE_MAX_MS;
   if (!playbackLimit || session.playbackLeaseUntil <= now || now >= playbackLimit) return null;
   return Math.max(1, Math.min(session.playbackLeaseUntil, playbackLimit) - now);
+}
+
+function activeDownloadTimeoutDelay(session, now = Date.now()) {
+  const downloadLimit = session.downloadStartedAt && session.downloadStartedAt + PLAYBACK_LEASE_MAX_MS;
+  if (!downloadLimit || session.downloadLeaseUntil <= now || now >= downloadLimit) return null;
+  return Math.max(1, Math.min(session.downloadLeaseUntil, downloadLimit) - now);
+}
+
+function downloadStorageLimit(freeBytes) {
+  if (!Number.isFinite(freeBytes) || freeBytes < 0) return 0;
+  return Math.max(0, Math.min(
+    DEFAULT_SESSION_DOWNLOAD_LIMIT_BYTES,
+    freeBytes - DOWNLOAD_STORAGE_RESERVE_BYTES
+  ));
 }
 
 function ticketDigest(ticket) {
@@ -48,6 +70,8 @@ class TerminalService {
     this.activeSession = null;
     this.sessionStarting = false;
     this.shuttingDown = false;
+    this.diagnosticsInProgress = false;
+    this.lastMemoryWarningAt = 0;
     this.vlcMonitor = new VlcProcessMonitor();
     this.playbackRelay = new PlaybackRelay({
       onActivity: (session) => {
@@ -63,7 +87,11 @@ class TerminalService {
     this.heartbeat = setInterval(() => this.pingClients(), HEARTBEAT_MS);
     this.heartbeat.unref();
     this.diagnosticsTimer = process.env.RUNNER_DIAGNOSTICS === '1'
-      ? setInterval(() => this.logDiagnostics(), 60_000)
+      ? setInterval(() => {
+        this.logDiagnostics().catch((error) => {
+          process.stderr.write(`[runner-diagnostics] snapshot_failed ${JSON.stringify({ code: error.code || error.name || 'unknown' })}\n`);
+        });
+      }, DIAGNOSTICS_INTERVAL_MS)
       : null;
     this.diagnosticsTimer?.unref();
   }
@@ -165,9 +193,18 @@ class TerminalService {
     }
     this.sessionStarting = true;
     let home;
-    try { home = await fs.mkdtemp(path.join(os.tmpdir(), 'mbox-terminal-')); }
+    let downloadDir;
+    let downloadStorageLimitBytes;
+    try {
+      home = await fs.mkdtemp(path.join(os.tmpdir(), 'mbox-terminal-'));
+      downloadDir = path.join(home, 'Downloads', 'MovieBox-TUI');
+      await fs.mkdir(downloadDir, { recursive: true, mode: 0o700 });
+      const disk = await fs.statfs(downloadDir);
+      downloadStorageLimitBytes = downloadStorageLimit(Number(disk.bavail) * Number(disk.bsize));
+    }
     catch (error) {
       this.sessionStarting = false;
+      if (home) await fs.rm(home, { recursive: true, force: true });
       throw error;
     }
     if (this.shuttingDown || this.activeSession || ws.readyState !== WebSocket.OPEN) {
@@ -184,10 +221,23 @@ class TerminalService {
       COLORTERM: 'truecolor',
       LANG: 'C.UTF-8',
     };
+    const downloadToken = crypto.randomBytes(32).toString('base64url');
     const session = {
-      ws, home, pty: null, startedAt: Date.now(), lastActivityAt: Date.now(),
+      ws, home, downloadDir, downloadStorageLimitBytes,
+      downloads: null, downloadStartedAt: 0, downloadLeaseUntil: 0,
+      pty: null, startedAt: Date.now(), lastActivityAt: Date.now(),
       inputBytes: 0, finished: false, timers: [], outputQueue: [], queuedOutputBytes: 0, sendingOutput: false
     };
+    session.downloads = new DownloadManager(downloadDir, downloadToken, {
+      storageLimitBytes: downloadStorageLimitBytes,
+      onActivity: () => {
+        if (session.finished) return;
+        const now = Date.now();
+        session.lastActivityAt = now;
+        session.downloadStartedAt ||= now;
+        session.downloadLeaseUntil = now + IDLE_TIMEOUT_MS;
+      }
+    });
     this.activeSession = session;
     this.sessionStarting = false;
     try {
@@ -209,8 +259,11 @@ class TerminalService {
     const absoluteCheck = () => {
       if (session.finished) return;
       const now = Date.now();
-      const extension = activePlaybackTimeoutDelay(session, now);
-      if (extension !== null) timer(absoluteCheck, extension);
+      const extensions = [
+        activePlaybackTimeoutDelay(session, now),
+        activeDownloadTimeoutDelay(session, now)
+      ].filter((extension) => extension !== null);
+      if (extensions.length) timer(absoluteCheck, Math.max(...extensions));
       else this.finishSession(session, 'session_timeout');
     };
     timer(absoluteCheck, SESSION_TIMEOUT_MS);
@@ -223,6 +276,25 @@ class TerminalService {
       timer(idleCheck, IDLE_TIMEOUT_MS);
     };
     timer(idleCheck, IDLE_TIMEOUT_MS);
+    let storageCheckInProgress = false;
+    const checkDownloadStorage = async () => {
+      if (session.finished || storageCheckInProgress) return;
+      storageCheckInProgress = true;
+      try {
+        const stats = await scanDownloadDirectory(session.downloadDir);
+        if (stats.activePartialFiles > 0) session.downloads.onActivity();
+        if (stats.allocatedBytes > session.downloadStorageLimitBytes) {
+          this.finishSession(session, 'download_storage_limit');
+          return;
+        }
+      } catch (error) {
+        process.stderr.write(`[runner-downloads] storage_check_failed ${JSON.stringify({ code: error.code || error.name || 'unknown' })}\n`);
+      } finally {
+        storageCheckInProgress = false;
+      }
+      if (!session.finished) timer(checkDownloadStorage, DOWNLOAD_STORAGE_CHECK_MS);
+    };
+    timer(checkDownloadStorage, DOWNLOAD_STORAGE_CHECK_MS);
 
     session.pty.onData((data) => {
       if (session.finished || ws.readyState !== WebSocket.OPEN) return;
@@ -240,7 +312,11 @@ class TerminalService {
     ws.once('close', () => this.finishSession(session, 'disconnect'));
     ws.once('error', () => this.finishSession(session, 'socket_error'));
     ws.on('pong', () => { ws.isAlive = true; });
-    ws.send(jsonMessage({ type: 'ready', cols: 80, rows: 24, maxSessionSeconds: SESSION_TIMEOUT_MS / 1000 }));
+    ws.send(jsonMessage({
+      type: 'ready', cols: 80, rows: 24, maxSessionSeconds: SESSION_TIMEOUT_MS / 1000,
+      downloadDirectory: session.downloadDir, downloadToken,
+      downloadStorageLimitBytes: session.downloadStorageLimitBytes
+    }));
   }
 
   handleSessionMessage(session, data, isBinary) {
@@ -360,6 +436,23 @@ class TerminalService {
     return this.playbackRelay.handle(request, response);
   }
 
+  async handleDownloadsRequest(request, response, pathname) {
+    const session = this.activeSession;
+    if (!session?.downloads || session.finished) {
+      response.writeHead(410, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      response.end(JSON.stringify({ error: 'Download session has ended' }));
+      return;
+    }
+    try { await session.downloads.handle(request, response, pathname); }
+    catch (error) {
+      process.stderr.write(`[runner-downloads] request_failed ${JSON.stringify({ code: error.code || error.name || 'unknown', method: request.method })}\n`);
+      if (!response.headersSent && !response.destroyed) {
+        response.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        response.end(JSON.stringify({ error: 'Download request failed' }));
+      } else if (!response.destroyed) response.destroy();
+    }
+  }
+
   finishSession(session, reason, exit = null) {
     if (!session || session.finished) return;
     session.finished = true;
@@ -370,16 +463,39 @@ class TerminalService {
     }
     for (const timer of session.timers) clearTimeout(timer);
     this.vlcMonitor.stopSession(session);
-    if (session.pty) {
-      try { session.pty.kill(); } catch {}
-    }
+    session.downloads?.close();
 
     if (this.activeSession === session) this.activeSession = null;
     if (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING) {
       this.sendControl(session.ws, { type: 'terminated', reason, ...(exit || {}) });
       if (session.ws.readyState === WebSocket.OPEN) session.ws.close(1000, reason.slice(0, 120));
     }
-    fs.rm(session.home, { recursive: true, force: true }).catch(() => {});
+    let homeRemoved = false;
+    const removeHome = () => {
+      if (homeRemoved || typeof session.home !== 'string') return;
+      homeRemoved = true;
+      fs.rm(session.home, { recursive: true, force: true }).catch((error) => {
+        process.stderr.write(`[runner] session_cleanup_failed ${JSON.stringify({ code: error.code || error.name || 'unknown' })}\n`);
+      });
+    };
+    if (session.pty && !exit && typeof session.pty.onExit === 'function') {
+      const cleanupTimeout = setTimeout(removeHome, 2500);
+      cleanupTimeout.unref();
+      session.pty.onExit(() => {
+        clearTimeout(cleanupTimeout);
+        removeHome();
+      });
+      try { session.pty.kill('SIGTERM'); }
+      catch {
+        clearTimeout(cleanupTimeout);
+        removeHome();
+      }
+    } else {
+      if (session.pty && !exit) {
+        try { session.pty.kill('SIGTERM'); } catch {}
+      }
+      removeHome();
+    }
   }
 
   queueTerminalOutput(session, output) {
@@ -427,21 +543,58 @@ class TerminalService {
     }
   }
 
-  logDiagnostics() {
-    const memory = process.memoryUsage();
-    const session = this.activeSession;
-    const observedVlcProcesses = [...this.vlcMonitor.sessions].reduce((count, record) => count + record.seen.size, 0);
-    process.stdout.write(`[runner-diagnostics] resources ${JSON.stringify({
-      rssBytes: memory.rss,
-      heapUsedBytes: memory.heapUsed,
-      externalBytes: memory.external,
-      webSocketClients: this.wss.clients.size,
-      terminalPtys: session?.pty ? 1 : 0,
-      terminalOutputQueuedBytes: session?.queuedOutputBytes || 0,
-      observedVlcProcesses,
-      playbackSessions: this.playbackRelay.records.size,
-      upstreamRequests: this.playbackRelay.activeRequests
-    })}\n`);
+  async logDiagnostics() {
+    if (this.diagnosticsInProgress) return;
+    this.diagnosticsInProgress = true;
+    try {
+      const memory = process.memoryUsage();
+      const session = this.activeSession;
+      const [processes, downloads] = await Promise.all([
+        collectProcessSnapshot(),
+        session ? scanDownloadDirectory(session.downloadDir) : Promise.resolve(null)
+      ]);
+      const sockets = [...this.wss.clients];
+      const socketBufferedBytes = sockets.reduce((total, ws) => total + ws.bufferedAmount, 0);
+      const snapshot = {
+        node: {
+          pid: process.pid,
+          rssBytes: memory.rss,
+          heapUsedBytes: memory.heapUsed,
+          heapTotalBytes: memory.heapTotal,
+          externalBytes: memory.external,
+          arrayBuffersBytes: memory.arrayBuffers
+        },
+        cgroupMemory: processes.cgroupMemory,
+        processCount: processes.processCount,
+        omittedProcessCount: processes.omittedProcessCount,
+        processRoleCounts: processes.roleCounts,
+        processes: processes.processes,
+        webSocketClients: sockets.length,
+        webSocketBufferedBytes: socketBufferedBytes,
+        terminalPtys: session?.pty ? 1 : 0,
+        terminalPtyPid: session?.pty?.pid || null,
+        terminalOutputQueuedBytes: session?.queuedOutputBytes || 0,
+        playbackSessions: this.playbackRelay.records.size,
+        upstreamRequests: this.playbackRelay.activeRequests,
+        downloads
+      };
+      process.stdout.write(`[runner-diagnostics] resources ${JSON.stringify(snapshot)}\n`);
+
+      const usage = processes.cgroupMemory.usagePercent;
+      const now = Date.now();
+      if (usage !== null && usage >= MEMORY_WARNING_THRESHOLD_PERCENT &&
+          now - this.lastMemoryWarningAt >= MEMORY_WARNING_INTERVAL_MS) {
+        this.lastMemoryWarningAt = now;
+        process.stderr.write(`[runner-warning] memory_pressure ${JSON.stringify({
+          usagePercent: usage,
+          currentBytes: processes.cgroupMemory.currentBytes,
+          limitBytes: processes.cgroupMemory.limitBytes,
+          processes: processes.processes.slice(0, 8)
+        })}\n`);
+      }
+    } finally {
+      this.diagnosticsInProgress = false;
+    }
   }
 
   pingClients() {
@@ -477,4 +630,7 @@ class TerminalService {
   }
 }
 
-module.exports = { TerminalService, SESSION_TIMEOUT_MS, IDLE_TIMEOUT_MS, PLAYBACK_LEASE_MAX_MS, activePlaybackTimeoutDelay };
+module.exports = {
+  TerminalService, SESSION_TIMEOUT_MS, IDLE_TIMEOUT_MS, PLAYBACK_LEASE_MAX_MS,
+  activePlaybackTimeoutDelay, activeDownloadTimeoutDelay, downloadStorageLimit
+};
