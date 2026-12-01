@@ -5,18 +5,29 @@
   "description": "Authenticated remote Linux diagnostics runner",
   "main": "src/server.js",
   "scripts": {
+    "build:frontend": "esbuild frontend/app.js --bundle --minify --outfile=public/assets/app.js",
+    "prestart": "npm run build:frontend",
     "start": "node src/server.js",
+    "predev": "npm run build:frontend",
     "dev": "node --watch src/server.js",
+    "pretest": "npm run build:frontend",
     "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
+    "@xmldom/xmldom": "0.9.12",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
     "node-pty": "^1.1.0",
     "ws": "^8.23.1"
   },
   "allowScripts": {
-    "node-pty@1.1.0": true
+    "node-pty@1.1.0": true,
+    "esbuild@0.28.2": true
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

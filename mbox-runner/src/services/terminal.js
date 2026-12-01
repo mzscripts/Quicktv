@@ -6,6 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const pty = require('node-pty');
 const { WebSocket, WebSocketServer } = require('ws');
+const { VlcProcessMonitor } = require('../terminal/vlc-process-monitor');
+const { PlaybackRelay } = require('../terminal/playback-relay');
 
 const TICKET_TTL_MS = 30_000;
 const MAX_TICKETS = 32;
@@ -37,6 +39,12 @@ class TerminalService {
     this.openSockets = 0;
     this.activeSession = null;
     this.shuttingDown = false;
+    this.vlcMonitor = new VlcProcessMonitor();
+    this.playbackRelay = new PlaybackRelay({
+      isSessionActive: (session) => this.activeSession === session && !session.finished,
+      onActivity: (session) => { if (this.activeSession === session && !session.finished) session.lastActivityAt = Date.now(); },
+      onRevoke: (session, event) => this.sendControl(session.ws, event)
+    });
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
     this.heartbeat = setInterval(() => this.pingClients(), HEARTBEAT_MS);
     this.heartbeat.unref();
@@ -102,7 +110,7 @@ class TerminalService {
   authenticateSocket(ws) {
     let settled = false;
     const authTimer = setTimeout(() => {
-      if (!settled) ws.close(4401, 'Authentication required');
+      if (!settled) ws.close(4401, 'Ticket required');
     }, AUTH_TIMEOUT_MS);
     authTimer.unref();
 
@@ -148,8 +156,8 @@ class TerminalService {
       PATH: '/usr/local/bin:/usr/bin:/bin',
       HOME: home,
       TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
       LANG: 'C.UTF-8',
-      NO_COLOR: '1'
     };
     const session = {
       ws, home, pty: null, startedAt: Date.now(), lastActivityAt: Date.now(),
@@ -199,7 +207,11 @@ class TerminalService {
     session.pty.onExit(({ exitCode, signal }) => {
       this.finishSession(session, 'process_exit', { exitCode, signal });
     });
-
+    this.vlcMonitor.start({
+      session,
+      rootPid: session.pty.pid,
+      emit: (event) => this.sendPlaybackEvent(session, event)
+    }).catch(() => {});
     ws.on('message', (data, isBinary) => this.handleSessionMessage(session, data, isBinary));
     ws.once('close', () => this.finishSession(session, 'disconnect'));
     ws.once('error', () => this.finishSession(session, 'socket_error'));
@@ -258,10 +270,32 @@ class TerminalService {
     if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount + Buffer.byteLength(frame) <= MAX_WS_BUFFERED_BYTES) ws.send(frame);
   }
 
+  sendPlaybackEvent(session, event) {
+    if (!session || session.finished || this.activeSession !== session || session.ws.readyState !== WebSocket.OPEN) return false;
+    if (!event || !['playback_candidate', 'playback_ready', 'playback_unavailable'].includes(event.type)) return false;
+    try {
+      if (event.type === 'playback_candidate') {
+        const link = this.playbackRelay.register(session, event.sidecar_url, { captured_at: event.captured_at });
+        if (!link) this.sendControl(session.ws, { type: 'playback_unavailable', event_id: event.event_id, source: event.source, reason: 'relay_unavailable', captured_at: event.captured_at });
+        else this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'moviebox_streamrelay' });
+        return Boolean(link);
+      }
+      this.sendControl(session.ws, event);
+      return true;
+    }
+    catch { return false; }
+  }
+
+  handlePlaybackRequest(request, response) {
+    return this.playbackRelay.handle(request, response);
+  }
+
   finishSession(session, reason, exit = null) {
     if (!session || session.finished) return;
     session.finished = true;
     for (const timer of session.timers) clearTimeout(timer);
+    this.vlcMonitor.stopSession(session);
+    this.playbackRelay.revokeSession(session);
     if (session.pty) {
       try { session.pty.kill(); } catch {}
     }
@@ -287,6 +321,7 @@ class TerminalService {
 
   shutdown() {
     this.shuttingDown = true;
+    this.vlcMonitor.shutdown();
     clearInterval(this.heartbeat);
     this.tickets.clear();
     if (this.activeSession) this.finishSession(this.activeSession, 'server_shutdown');

@@ -2,6 +2,8 @@
 
 const http = require('node:http');
 const os = require('node:os');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { isAuthorized } = require('./auth');
 const { health } = require('./routes/health');
 const { diagnostics } = require('./routes/test');
@@ -11,6 +13,34 @@ const { TerminalService } = require('./services/terminal');
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const SERVICE = 'mbox-runner';
 const VERSION = require('../package.json').version;
+// Open access is deliberately opt-in; an absent or unrecognized value stays restricted.
+const OPEN_ACCESS_MODE = process.env.OPEN_ACCESS_MODE === 'true';
+const PUBLIC_FILES = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/assets/app.js', ['assets/app.js', 'text/javascript; charset=utf-8']],
+  ['/assets/app.css', ['assets/app.css', 'text/css; charset=utf-8']]
+]);
+
+async function serveStatic(pathname, response) {
+  const entry = PUBLIC_FILES.get(pathname);
+  if (!entry) return false;
+  const filename = path.join(__dirname, '..', 'public', entry[0]);
+  try {
+    const body = await fs.readFile(filename);
+    response.writeHead(200, {
+      'content-type': entry[1], 'content-length': body.length, 'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+      'permissions-policy': 'camera=(), microphone=(), geolocation=()'
+    });
+    response.end(body);
+    return true;
+  } catch {
+    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+    response.end('Not found');
+    return true;
+  }
+}
 
 function send(response, status, payload) {
   const body = JSON.stringify(payload);
@@ -52,27 +82,34 @@ function readJson(request, limit = 1024) {
   });
 }
 
-function createRunnerServer() {
+function createRunnerServer({ openAccessMode = OPEN_ACCESS_MODE } = {}) {
   const terminal = new TerminalService();
   const server = http.createServer(async (request, response) => {
   const started = Date.now();
   let url;
   try { url = new URL(request.url, 'http://localhost'); }
   catch { send(response, 400, { error: 'Bad request' }); return; }
-  // Log only method, path, status and duration. Never log headers or query values.
-  response.on('finish', () => process.stdout.write(`${request.method} ${url.pathname} ${response.statusCode} ${Date.now() - started}ms\n`));
+  // Playback paths contain temporary bearer capabilities; never put them in logs.
+  const loggedPath = url.pathname.startsWith('/playback/') ? '/playback/[capability]' : url.pathname;
+  response.on('finish', () => process.stdout.write(`${request.method} ${loggedPath} ${response.statusCode} ${Date.now() - started}ms\n`));
 
   try {
     if (request.method === 'GET' && url.pathname === '/') {
-      send(response, 200, { service: SERVICE, version: VERSION, endpoints: ['GET /', 'GET /health', 'POST /api/test', 'GET /api/info', 'POST /api/terminal/ticket', 'WS /ws/terminal'] });
+      await serveStatic('/', response);
       return;
     }
+    if (url.pathname.startsWith('/playback/')) {
+      await terminal.handlePlaybackRequest(request, response);
+      return;
+    }
+    if (request.method === 'GET' && await serveStatic(url.pathname, response)) return;
     if (request.method === 'GET' && url.pathname === '/health') {
       send(response, 200, health());
       return;
     }
     if ((request.method === 'POST' && url.pathname === '/api/terminal/ticket') || (request.method === 'POST' && url.pathname === '/api/test') || (request.method === 'GET' && url.pathname === '/api/info')) {
-      if (!isAuthorized(request)) {
+      const isTicketRequest = request.method === 'POST' && url.pathname === '/api/terminal/ticket';
+      if ((!isTicketRequest || !openAccessMode) && !isAuthorized(request)) {
         send(response, 401, { error: 'Unauthorized' });
         return;
       }
@@ -148,4 +185,4 @@ if (require.main === module) {
   server.listen(PORT, '0.0.0.0', () => process.stdout.write(`${SERVICE} listening on 0.0.0.0:${PORT}\n`));
 }
 
-module.exports = { createRunnerServer };
+module.exports = { createRunnerServer, serveStatic, PUBLIC_FILES };

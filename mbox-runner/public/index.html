@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MovieBox Remote Runner</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <main>
+    <header><p class="eyebrow">QUICKTV · REMOTE LINUX</p><h1>MovieBox Runner</h1><p class="lede">The actual MovieBox-TUI terminal connects automatically.</p></header>
+    <section class="connect" aria-label="Connection status">
+      <p id="connection" role="status" aria-live="polite">Connecting…</p>
+    </section>
+    <section class="terminal-section" aria-label="Remote terminal">
+      <div class="terminal-toolbar"><strong>Terminal</strong><span>Type help, then moviebox. Use the terminal keys as usual.</span></div>
+      <div id="terminal" class="terminal" aria-label="Remote terminal"></div>
+      <p class="terminal-hint">Click the terminal to focus · Ctrl-] ends session</p>
+    </section>
+    <section class="playback-section" aria-labelledby="playback-title">
+      <div class="section-heading"><div><p class="eyebrow">CAPTURED FROM VLC</p><h2 id="playback-title">Playback URLs</h2></div><span id="playback-count" class="count">0</span></div>
+      <p id="empty" class="empty">No playback URLs captured in this session yet.</p>
+      <ol id="playbacks" class="playbacks" aria-live="polite"></ol>
+    </section>
+  </main>
+</body>
+</html>

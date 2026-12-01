@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const { after, before, test } = require('node:test');
 const { once } = require('node:events');
 const { WebSocket } = require('ws');
@@ -13,7 +14,7 @@ let wsUrl;
 
 before(async () => {
   process.env.RUNNER_TEST_TOKEN = TOKEN;
-  app = createRunnerServer();
+  app = createRunnerServer({ openAccessMode: true });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
   const address = app.server.address();
@@ -68,11 +69,41 @@ function waitClose(ws) {
   return once(ws, 'close');
 }
 
-test('ticket endpoint requires the existing bearer token', async () => {
-  const unauthenticated = await issueTicket(null);
-  assert.equal(unauthenticated.response.status, 401);
-  const incorrect = await issueTicket('wrong-token');
-  assert.equal(incorrect.response.status, 401);
+test('open-access mode issues a ticket without a runner token', async () => {
+  const { response, body } = await issueTicket(null);
+  assert.equal(response.status, 201);
+  assert.equal(typeof body.ticket, 'string');
+  assert.equal(body.websocketPath, '/ws/terminal');
+});
+
+test('restricted mode still requires a valid runner token when open access is disabled', async (t) => {
+  const restricted = createRunnerServer({ openAccessMode: false });
+  restricted.server.listen(0, '127.0.0.1');
+  await once(restricted.server, 'listening');
+  t.after(async () => {
+    restricted.terminal.shutdown();
+    restricted.server.close();
+    await once(restricted.server, 'close');
+  });
+  const url = `http://127.0.0.1:${restricted.server.address().port}/api/terminal/ticket`;
+  const missing = await fetch(url, { method: 'POST', body: '{}' });
+  assert.equal(missing.status, 401);
+  const accepted = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(accepted.status, 201);
+});
+
+test('ticket expiry and per-peer issuance rate limits are enforced', async () => {
+  const issued = app.terminal.issueTicket('expiry-test');
+  const digest = crypto.createHash('sha256').update(issued.body.ticket).digest('hex');
+  app.terminal.tickets.get(digest).expiresAt = Date.now() - 1;
+  assert.equal(app.terminal.redeemTicket(issued.body.ticket), false);
+  const expiredSocket = new WebSocket(wsUrl);
+  await once(expiredSocket, 'open');
+  expiredSocket.send(JSON.stringify({ type: 'auth', ticket: issued.body.ticket }));
+  assert.equal((await waitClose(expiredSocket))[0], 4401);
+  app.terminal.ticketRates.delete('rate-test');
+  for (let index = 0; index < 10; index += 1) assert.equal(app.terminal.issueTicket('rate-test').status, 201);
+  assert.equal(app.terminal.issueTicket('rate-test').status, 429);
 });
 
 test('WebSocket without a valid first-message ticket cannot create a PTY', async () => {

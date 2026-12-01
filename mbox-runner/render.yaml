@@ -4,8 +4,13 @@ services:
     runtime: docker
     plan: free
     region: singapore
+    numInstances: 1
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
-      - key: RUNNER_TEST_TOKEN
+      - key: NODE_ENV
+        value: production
+      - key: OPEN_ACCESS_MODE
+        value: "true"
+      - key: PLAYBACK_PUBLIC_ORIGIN
         sync: false
