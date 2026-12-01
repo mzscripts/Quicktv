@@ -1,6 +1,6 @@
 # MovieBox Remote Runner
 
-MovieBox Remote Runner provides a browser terminal for the actual MovieBox-TUI through a constrained PTY. The browser displays playback URLs observed from VLC processes. It does not play video in the browser.
+MovieBox Remote Runner provides the actual MovieBox-TUI through a constrained browser PTY and plays supported VLC-captured media through a same-origin Quicktv relay. MovieBox remains responsible for discovery and selection; upstream media URLs and credentials stay server-side.
 
 ## Temporary open-access development mode
 
@@ -20,7 +20,7 @@ docker run --rm -p 3000:3000 \
   mbox-runner
 ```
 
-Open `http://localhost:3000/`. xterm.js initializes and connects to the MovieBox-TUI terminal automatically. Type `help`, then `moviebox`. The page reconnects with a fresh ticket after a dropped connection. Set `PORT` to override the default port 3000.
+Open `http://localhost:3000/`. xterm.js connects and MovieBox-TUI starts automatically. If it cannot launch, the terminal shows the launch error and the page offers a retry. The page reconnects with a fresh ticket after a dropped connection without clearing an active browser playback session. Set `PORT` to override the default port 3000.
 
 For a local Node run, set `OPEN_ACCESS_MODE=true` in the environment before `npm start`. The host run does not install the Linux MovieBox-TUI executable; use Docker to test it.
 
@@ -32,9 +32,9 @@ Before public release, set `OPEN_ACCESS_MODE=false` or remove the variable, conf
 
 ## Protections and architecture
 
-The fixed console allows diagnostics and a dedicated `moviebox` command that starts only `/usr/local/bin/moviebox-tui`; there is no arbitrary command endpoint or general-purpose shell. Sessions use a private temporary `HOME`, sanitized environment, one active PTY, bounded connections and tickets, per-IP ticket issuance limits, 30-second ticket expiry, input/output and WebSocket message limits, terminal dimension validation, idle/session timeouts, and disconnect/shutdown cleanup. The container runs as the non-root `runner` user. Rate limiting uses the direct TCP peer address (`request.socket.remoteAddress`); the service does not trust `Host` or forwarded headers. Behind a hosting proxy, requests may share the proxy's peer address and rate limit bucket.
+The fixed console starts `/usr/local/bin/moviebox-tui` automatically and retains a dedicated `moviebox` recovery command; there is no arbitrary command endpoint or general-purpose shell. Sessions use a private temporary `HOME`, sanitized environment, one active PTY, bounded connections and tickets, per-IP ticket issuance limits, 30-second ticket expiry, input/output and WebSocket message limits, terminal dimension validation, idle/session timeouts, and disconnect/shutdown cleanup. Terminal output is sent in bounded frames with a bounded pending queue instead of a cumulative session byte limit. The container runs as the non-root `runner` user. Rate limiting uses the direct TCP peer address (`request.socket.remoteAddress`); the service does not trust `Host` or forwarded headers. Behind a hosting proxy, requests may share the proxy's peer address and rate limit bucket.
 
-Playback capabilities remain random, short-lived, session-scoped, and revoked on session cleanup. The relay accepts only restricted requests to the exact observed loopback StreamRelay and validated destination/path. The internal StreamRelay port is not exposed. `PLAYBACK_PUBLIC_ORIGIN` is used to construct public links; request `Host` and forwarding headers are not trusted.
+Playback sessions are independent of terminal WebSocket lifetime. Their random bearer capabilities renew through a same-origin endpoint while playback is active, expire after a bounded lease (8 hours maximum), and are explicitly revoked on stop or replacement. Terminal disconnect does not revoke a playable session. A new MovieBox capture revokes the previous browser playback before registering its replacement. The relay accepts only restricted requests to the exact observed loopback StreamRelay and validated destination/path, streams byte ranges, and does not expose the internal StreamRelay port or upstream signed URL. `PLAYBACK_PUBLIC_ORIGIN` is used to construct public links; request `Host` and forwarding headers are not trusted.
 
 ## Local development and controls
 
@@ -46,6 +46,8 @@ OPEN_ACCESS_MODE=true npm start
 ```
 
 The host run does not install the Linux MovieBox-TUI binary; use Docker for the full launcher flow. Set `PORT` to change the listen port. Press **q** or **Ctrl-C** in MovieBox-TUI to return to the runner prompt. **Ctrl-]** terminates the whole terminal session. Sessions end after 10 minutes total or 2 minutes idle. A disconnect starts a fresh session when the browser reconnects.
+
+`PLAYBACK_CAPABILITY_TTL_MS` optionally sets the renewable playback capability interval from 30 seconds to 10 minutes (default 3 minutes); the total lease is capped at 8 hours. `PLAYBACK_DEBUG=1` enables sanitized relay diagnostics. `RUNNER_DIAGNOSTICS=1` enables periodic memory and resource-count snapshots. Both flags are disabled by default and do not log signed URLs, query strings, cookies, or authorization values.
 
 `GET /health` is public. `POST /api/terminal/ticket` is public only when `OPEN_ACCESS_MODE=true`; otherwise it requires `RUNNER_TEST_TOKEN`. `POST /api/test` and `GET /api/info` remain token-protected in both modes. The optional command-line client and Python diagnostics scripts require `RUNNER_TEST_TOKEN`.
 

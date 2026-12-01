@@ -280,8 +280,15 @@ export function createPlayer({ video, status, playButton, createDashPlayer, erro
     instance.on?.(events.error || errorEvent, (event) => {
       if (!active) return;
       const detail = safeDashError(event);
-      trace('dash-error', { ...detail, ...safeDashResponse(event) });
-      fail(detail.message ? `DASH.js error (${detail.category || 'unknown'} ${detail.code ?? 'no code'}): ${detail.message}` : DASH_ERROR);
+      const response = safeDashResponse(event);
+      trace('dash-error', { ...detail, ...response });
+      if ([401, 403].includes(response.responseStatus)) {
+        fail('The upstream source rejected playback authorization.');
+      } else if ([404, 410, 419].includes(response.responseStatus)) {
+        fail('The upstream media resource is no longer available or its signed URL expired.');
+      } else {
+        fail(detail.message ? `DASH.js error (${detail.category || 'unknown'} ${detail.code ?? 'no code'}): ${detail.message}` : DASH_ERROR);
+      }
     });
     if (events.manifestLoaded) instance.on?.(events.manifestLoaded, () => {
       const audio = instance.getCurrentTrackFor?.('audio');

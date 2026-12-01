@@ -43,7 +43,12 @@ async function prepareHeadlessVlc(home) {
   }
 }
 
-async function runMoviebox({ spawnImpl = spawn, signalTarget = process, baseEnv = process.env } = {}) {
+async function runMoviebox({
+  spawnImpl = spawn,
+  signalTarget = process,
+  baseEnv = process.env,
+  onStarted = () => {}
+} = {}) {
   const env = movieboxEnvironment(baseEnv);
   await prepareConfig(env.MOVIEBOX_CONFIG_DIR);
   await prepareHeadlessVlc(env.HOME);
@@ -73,6 +78,7 @@ async function runMoviebox({ spawnImpl = spawn, signalTarget = process, baseEnv 
       signalTarget.removeListener('SIGTERM', terminate);
       resolve(result);
     };
+    child.once('spawn', onStarted);
     const terminate = () => {
       if (stopping || settled) return;
       stopping = true;

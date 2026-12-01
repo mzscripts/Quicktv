@@ -12,9 +12,10 @@
     <header><p class="eyebrow">QUICKTV · REMOTE LINUX</p><h1>MovieBox Runner</h1><p class="lede">The actual MovieBox-TUI terminal connects automatically.</p></header>
     <section class="connect" aria-label="Connection status">
       <p id="connection" role="status" aria-live="polite">Connecting…</p>
+      <button id="moviebox-retry" class="secondary" type="button" hidden>Start MovieBox</button>
     </section>
     <section class="terminal-section" aria-label="Remote terminal">
-      <div class="terminal-toolbar"><strong>Terminal</strong><span>Type help, then moviebox. Use the terminal keys as usual.</span></div>
+      <div class="terminal-toolbar"><strong>Terminal</strong><span>MovieBox starts automatically. Use the terminal keys as usual.</span></div>
       <div id="terminal" class="terminal" aria-label="Remote terminal"></div>
       <p class="terminal-hint">Click the terminal to focus · Ctrl-] ends session</p>
     </section>
@@ -22,6 +23,7 @@
       <div class="section-heading"><div><p class="eyebrow">BROWSER PLAYER</p><h2 id="player-title">Now playing</h2></div></div>
       <video id="player-video" class="player-video" controls playsinline preload="metadata"></video>
       <p id="player-status" class="player-status" role="status" aria-live="polite" data-tone="info">Waiting for a captured stream.</p>
+      <button id="player-stop" class="secondary" type="button">Stop playback</button>
       <button id="player-play" class="player-play" type="button" hidden>Play</button>
     </section>
     <section class="playback-section" aria-labelledby="playback-title">

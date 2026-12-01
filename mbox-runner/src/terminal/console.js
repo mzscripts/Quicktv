@@ -24,7 +24,34 @@ let busy = false;
 let launchingMoviebox = false;
 let quitting = false;
 
-process.stdout.write('Authenticated terminal ready. Type help for the fixed command list.\r\n');
+function reportMovieboxStatus(status) {
+  process.stdout.write(`\x1b]777;quicktv;moviebox;${status}\x07`);
+}
+
+async function launchMoviebox() {
+  launchingMoviebox = true;
+  reportMovieboxStatus('starting');
+  process.stdout.write('\r\nStarting MovieBox-TUI...\r\n');
+  let result;
+  try { result = await runMoviebox({ onStarted: () => reportMovieboxStatus('started') }); }
+  catch (error) { result = { error, stopping: false, code: null, signal: null }; }
+
+  if (result.stopping) {
+    process.exit(143);
+    return;
+  }
+  if (result.error) {
+    reportMovieboxStatus('failed');
+    process.stdout.write(`\r\nMovieBox-TUI could not start: ${result.error.code || 'launch error'}.\r\n`);
+  } else {
+    reportMovieboxStatus('stopped');
+    process.stdout.write(`\r\nMovieBox-TUI exited${result.signal ? ` (${result.signal})` : ` (code ${result.code})`}.\r\n`);
+  }
+  launchingMoviebox = false;
+  busy = false;
+  process.stdin.resume();
+  startPrompt();
+}
 
 function startPrompt() {
   rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: 'runner> ', terminal: true, historySize: 0 });
@@ -42,23 +69,7 @@ function startPrompt() {
     if (command === 'moviebox') {
       launchingMoviebox = true;
       rl.close();
-      process.stdout.write('\r\nLaunching MovieBox-TUI. Quit it with q or Ctrl-C to return here.\r\n');
-      let result;
-      try { result = await runMoviebox(); }
-      catch (error) { result = { error, stopping: false, code: null, signal: null }; }
-      if (result.stopping) {
-        process.exit(143);
-        return;
-      }
-      if (result.error) {
-        process.stdout.write(`\r\nMovieBox-TUI could not start: ${result.error.code || 'launch error'}.\r\n`);
-      } else {
-        process.stdout.write(`\r\nMovieBox-TUI exited${result.signal ? ` (${result.signal})` : ` (code ${result.code})`}.\r\n`);
-      }
-      launchingMoviebox = false;
-      busy = false;
-      process.stdin.resume();
-      startPrompt();
+      await launchMoviebox();
       return;
     }
     const action = COMMANDS.get(command);
@@ -72,4 +83,4 @@ function startPrompt() {
   });
 }
 
-startPrompt();
+launchMoviebox();

@@ -10,6 +10,9 @@ const { isPublicHttpUrl, cleanHeaderValue } = require('./vlc-process-monitor');
 const DEFAULT_TTL_MS = 3 * 60_000;
 const MAX_LEASE_MS = 8 * 60 * 60_000;
 const MIN_RENEW_INTERVAL_MS = 15_000;
+const MIN_TTL_MS = 30_000;
+const MAX_TTL_MS = 10 * 60_000;
+const MAX_REVOCATIONS = 128;
 const MAX_MANIFEST_BYTES = 10 * 1024 * 1024;
 // Direct captures are only relayed when they are one self-contained media file.
 const DIRECT_FORMATS = new Set(['mp4', 'webm']);
@@ -24,7 +27,7 @@ const DEFAULT_VLC_USER_AGENT = 'VLC/3.0.21 LibVLC/3.0.21';
 const DIRECT_PASSTHROUGH_HEADERS = ['range', 'if-range', 'if-none-match', 'if-modified-since'];
 const SIDECAR_PASSTHROUGH_HEADERS = [...DIRECT_PASSTHROUGH_HEADERS, 'accept', 'user-agent', 'referer'];
 // Response headers that help identify why a CDN refused a request. None of them carry credentials.
-const DIAGNOSTIC_RESPONSE_HEADERS = ['content-type', 'content-length', 'server', 'via', 'x-cache', 'cf-ray', 'x-amz-cf-id', 'x-request-id', 'retry-after', 'www-authenticate', 'x-error', 'x-reason'];
+const DIAGNOSTIC_RESPONSE_HEADERS = ['content-type', 'content-length', 'server', 'via', 'x-cache', 'cf-ray', 'x-amz-cf-id', 'x-request-id', 'retry-after', 'x-error', 'x-reason'];
 const DIAGNOSTIC_BODY_BYTES = 512;
 
 function defaultRequest(options) {
@@ -33,6 +36,42 @@ function defaultRequest(options) {
 
 function digest(capability) {
   return crypto.createHash('sha256').update(capability).digest('hex');
+}
+
+function validContentRange(value, statusCode) {
+  if (typeof value !== 'string') return false;
+  if (statusCode === 206) {
+    const match = value.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
+    if (!match) return false;
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const total = match[3] === '*' ? null : Number(match[3]);
+    return Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start &&
+      (total === null || Number.isSafeInteger(total) && total > end);
+  }
+  return statusCode === 416 && /^bytes \*\/(?:\d+|\*)$/i.test(value);
+}
+
+function diagnosticSource(record) {
+  const pathname = record.direct?.pathname || record.route || '';
+  return {
+    host: record.direct?.hostname || record.targetAuthority || 'streamrelay',
+    extension: pathname.match(/\.[a-z0-9]{1,8}$/i)?.[0]?.toLowerCase() || 'unknown'
+  };
+}
+
+function sanitizeDiagnosticBody(value) {
+  return value
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL]')
+    .replace(/([?&](?:sig|signature|token|key|auth|expires)=)[^&\s"'<>]*/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, DIAGNOSTIC_BODY_BYTES);
+}
+
+function configuredTtl(value = process.env.PLAYBACK_CAPABILITY_TTL_MS) {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isInteger(parsed) && parsed >= MIN_TTL_MS && parsed <= MAX_TTL_MS ? parsed : DEFAULT_TTL_MS;
 }
 
 function formatForPath(pathname) {
@@ -202,23 +241,32 @@ function rewriteDashManifest(xml, record, manifestPath = record.route) {
 }
 
 class PlaybackRelay {
-  constructor({ origin = configuredOrigin(), ttlMs = DEFAULT_TTL_MS, now = Date.now, httpRequest = defaultRequest, onRevoke = () => {}, onActivity = () => {}, isSessionActive = () => true, debug = process.env.PLAYBACK_DEBUG === '1', logger = console } = {}) {
+  constructor({ origin = configuredOrigin(), ttlMs = configuredTtl(), now = Date.now, httpRequest = defaultRequest, onRevoke = () => {}, onActivity = () => {}, debug = process.env.PLAYBACK_DEBUG === '1', logger = console } = {}) {
     this.origin = origin;
     this.ttlMs = ttlMs;
     this.now = now;
     this.httpRequest = httpRequest;
     this.onRevoke = onRevoke;
     this.onActivity = onActivity;
-    this.isSessionActive = isSessionActive;
     this.debug = debug;
     this.logger = logger;
     this.records = new Map();
     this.bySession = new WeakMap();
+    this.revocations = new Map();
     this.activeRequests = 0;
   }
 
+  logDiagnostic(action, record, details = {}) {
+    if (!this.debug || !this.logger?.info) return;
+    this.logger.info(`[playback-relay] ${action}`, JSON.stringify({
+      ...diagnosticSource(record),
+      eventId: record.eventId,
+      ...details
+    }));
+  }
+
   register(session, sidecarUrl, metadata = {}) {
-    if (!this.origin || !session || session.finished || this.records.size >= MAX_CAPABILITIES) return null;
+    if (!this.origin || !session || this.records.size >= MAX_CAPABILITIES) return null;
     const sidecar = parseSidecarUrl(sidecarUrl);
     if (!sidecar) return null;
     const capability = crypto.randomBytes(32).toString('base64url');
@@ -230,7 +278,7 @@ class PlaybackRelay {
       key, session, port: sidecar.port, route: sidecar.route, initialSearch: sidecar.search, targetAuthority: sidecar.targetAuthority,
       targetScheme: sidecar.targetScheme, allowedSubPaths: new Set(), publicPrefix, eventId,
       allowedPrefixes: new Set([targetPathPrefix(sidecar.route)]),
-      expiresAt, leaseStartedAt: this.now(), lastRenewalAt: this.now() - MIN_RENEW_INTERVAL_MS, active: 0, revoked: false, timer: null
+      expiresAt, leaseStartedAt: this.now(), lastRenewalAt: this.now() - MIN_RENEW_INTERVAL_MS, active: 0, requests: new Set(), revoked: false, timer: null
     };
     const timerDelay = Math.max(1, expiresAt - this.now());
     record.timer = setTimeout(() => this.revoke(key, 'expired'), timerDelay);
@@ -239,6 +287,7 @@ class PlaybackRelay {
     let keys = this.bySession.get(session);
     if (!keys) { keys = new Set(); this.bySession.set(session, keys); }
     keys.add(key);
+    this.logDiagnostic('session_created', record, { source: 'moviebox_streamrelay', ttlMs: this.ttlMs });
     return {
       event_id: eventId,
       url: `${publicPrefix}${sidecar.route}`,
@@ -256,7 +305,7 @@ class PlaybackRelay {
   // on this capability record only, so the upstream fetch matches what VLC sent and a later
   // playback can never inherit them.
   registerDirect(session, url, metadata = {}) {
-    if (!this.origin || !session || session.finished || this.records.size >= MAX_CAPABILITIES) return null;
+    if (!this.origin || !session || this.records.size >= MAX_CAPABILITIES) return null;
     if (typeof url !== 'string' || url.length > 8192 || !isPublicHttpUrl(url)) return null;
     let target;
     try { target = new URL(url); } catch { return null; }
@@ -276,7 +325,7 @@ class PlaybackRelay {
       upstreamUserAgent: cleanHeaderValue(metadata.httpUserAgent, 512),
       route: target.pathname, initialSearch: target.search, targetAuthority: target.host.toLowerCase(),
       targetScheme: target.protocol.slice(0, -1), allowedSubPaths: new Set(), publicPrefix, eventId,
-      allowedPrefixes: new Set(), expiresAt, leaseStartedAt: this.now(), lastRenewalAt: this.now() - MIN_RENEW_INTERVAL_MS, active: 0, revoked: false, timer: null
+      allowedPrefixes: new Set(), expiresAt, leaseStartedAt: this.now(), lastRenewalAt: this.now() - MIN_RENEW_INTERVAL_MS, active: 0, requests: new Set(), revoked: false, timer: null
     };
     const timerDelay = Math.max(1, expiresAt - this.now());
     record.timer = setTimeout(() => this.revoke(key, 'expired'), timerDelay);
@@ -285,6 +334,7 @@ class PlaybackRelay {
     let keys = this.bySession.get(session);
     if (!keys) { keys = new Set(); this.bySession.set(session, keys); }
     keys.add(key);
+    this.logDiagnostic('session_created', record, { source: 'direct_http', ttlMs: this.ttlMs });
     return {
       event_id: eventId,
       url: `${publicPrefix}${target.pathname}`,
@@ -298,7 +348,7 @@ class PlaybackRelay {
     if (typeof capability !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(capability)) return null;
     const key = digest(capability);
     const record = this.records.get(key);
-    if (!record || record.revoked || record.expiresAt <= this.now() || record.session.finished) {
+    if (!record || record.revoked || record.expiresAt <= this.now()) {
       if (record) this.revoke(key, 'expired');
       return null;
     }
@@ -307,19 +357,33 @@ class PlaybackRelay {
 
   renew(session, eventId) {
     const keys = this.bySession.get(session);
-    if (!keys || session.finished || !this.isSessionActive(session)) return null;
+    if (!keys) return null;
     const record = [...keys].map((key) => this.records.get(key)).find((item) => item?.eventId === eventId);
-    if (!record || record.revoked || record.expiresAt <= this.now()) return null;
-    if (this.now() - record.lastRenewalAt < MIN_RENEW_INTERVAL_MS) return null;
-    if (this.now() - record.leaseStartedAt >= MAX_LEASE_MS) {
+    return record ? this.renewRecord(record) : null;
+  }
+
+  renewCapability(capability) {
+    const record = this.lookup(capability);
+    if (!record) return null;
+    return this.renewRecord(record);
+  }
+
+  renewRecord(record) {
+    const now = this.now();
+    const leaseDeadline = record.leaseStartedAt + MAX_LEASE_MS;
+    if (now >= leaseDeadline) {
       this.revoke(record.key, 'lease_limit');
       return null;
     }
-    record.expiresAt = this.now() + this.ttlMs;
-    record.lastRenewalAt = this.now();
-    clearTimeout(record.timer);
-    record.timer = setTimeout(() => this.revoke(record.key, 'expired'), this.ttlMs);
-    record.timer.unref?.();
+    if (now - record.lastRenewalAt >= MIN_RENEW_INTERVAL_MS) {
+      record.expiresAt = Math.min(now + this.ttlMs, leaseDeadline);
+      record.lastRenewalAt = now;
+      clearTimeout(record.timer);
+      record.timer = setTimeout(() => this.revoke(record.key, 'expired'), Math.max(1, record.expiresAt - now));
+      record.timer.unref?.();
+      this.logDiagnostic('session_renewed', record, { expiresAt: new Date(record.expiresAt).toISOString() });
+    }
+    try { this.onActivity(record.session); } catch {}
     return { expires_at: new Date(record.expiresAt).toISOString(), max_lease_ms: MAX_LEASE_MS };
   }
 
@@ -334,8 +398,12 @@ class PlaybackRelay {
     if (!record || record.revoked) return false;
     record.revoked = true;
     clearTimeout(record.timer);
+    this.logDiagnostic('session_revoked', record, { reason });
     this.records.delete(key);
     this.bySession.get(record.session)?.delete(key);
+    if (this.revocations.size >= MAX_REVOCATIONS) this.revocations.delete(this.revocations.keys().next().value);
+    this.revocations.set(key, { reason, at: this.now() });
+    for (const request of record.requests) request.destroy();
     try { this.onRevoke(record.session, { type: 'playback_revoked', event_id: record.eventId, reason }); } catch {}
     return true;
   }
@@ -355,8 +423,8 @@ class PlaybackRelay {
       const value = upstreamResponse.headers[name];
       if (value !== undefined) responseHeaders[name] = String(value).slice(0, 200);
     }
-    let referrerHost = null;
-    try { referrerHost = sentHeaders.referer ? new URL(sentHeaders.referer).host : null; } catch {}
+    let refererHost = null;
+    try { refererHost = sentHeaders.referer ? new URL(sentHeaders.referer).host : null; } catch {}
     let body = '';
     upstreamResponse.on('data', (chunk) => {
       if (body.length < DIAGNOSTIC_BODY_BYTES) body += chunk.toString('utf8').slice(0, DIAGNOSTIC_BODY_BYTES - body.length);
@@ -364,10 +432,10 @@ class PlaybackRelay {
     upstreamResponse.once('end', () => {
       this.logger.warn('[playback-relay] upstream refused direct fetch', JSON.stringify({
         status: upstreamResponse.statusCode,
-        target: `${record.direct.host}${record.direct.pathname}`,
-        sent: { userAgent: sentHeaders['user-agent'], refererHost, range: sentHeaders.range || null },
+        ...diagnosticSource(record),
+        sent: { usesVlcUserAgent: Boolean(sentHeaders['user-agent']), refererHost, range: sentHeaders.range || null },
         responseHeaders,
-        bodyStart: body.replace(/\s+/g, ' ').trim()
+        bodyStart: sanitizeDiagnosticBody(body)
       }));
     });
   }
@@ -379,10 +447,39 @@ class PlaybackRelay {
     const match = rawPath.match(/^\/playback\/([A-Za-z0-9_-]{43})(\/.*)$/);
     if (!match) return this.sendError(response, 404, 'Not found');
     const record = this.lookup(match[1]);
-    if (!record) return this.sendError(response, 410, 'Playback link expired or revoked');
-    if (record.session.finished || !this.isSessionActive(record.session)) {
-      this.revoke(record.key, 'session_ended');
-      return this.sendError(response, 410, 'Playback link expired or revoked');
+    if (!record) {
+      const revocation = this.revocations.get(digest(match[1]));
+      const message = revocation?.reason === 'expired' ? 'Playback capability expired'
+        : revocation ? 'Playback session revoked'
+          : 'Playback capability not found or expired';
+      return this.sendError(response, 410, message);
+    }
+    if (match[2] === '/renew') {
+      if (request.method !== 'POST') return this.sendError(response, 405, 'Method not allowed', { allow: 'POST' });
+      if (rawSearch || Number(request.headers['content-length'] || 0) > 0 || request.headers['transfer-encoding']) {
+        return this.sendError(response, 400, 'Playback renewal does not accept a request body or query string');
+      }
+      const lease = this.renewRecord(record);
+      if (!lease) return this.sendError(response, 410, 'Playback session reached its maximum lifetime');
+      const body = JSON.stringify(lease);
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff'
+      });
+      response.end(body);
+      return;
+    }
+    if (match[2] === '/stop') {
+      if (request.method !== 'POST') return this.sendError(response, 405, 'Method not allowed', { allow: 'POST' });
+      if (rawSearch || Number(request.headers['content-length'] || 0) > 0 || request.headers['transfer-encoding']) {
+        return this.sendError(response, 400, 'Playback stop does not accept a request body or query string');
+      }
+      this.revoke(record.key, 'playback_ended');
+      response.writeHead(204, { 'cache-control': 'no-store' });
+      response.end();
+      return;
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') return this.sendError(response, 405, 'Method not allowed', { allow: 'GET, HEAD' });
     if (Number(request.headers['content-length'] || 0) > 0 || request.headers['transfer-encoding']) return this.sendError(response, 400, 'Request bodies are not allowed');
@@ -403,6 +500,7 @@ class PlaybackRelay {
       settled = true;
       record.active = Math.max(0, record.active - 1);
       this.activeRequests = Math.max(0, this.activeRequests - 1);
+      if (upstream) record.requests.delete(upstream);
     };
 
     const options = record.direct ? {
@@ -436,11 +534,15 @@ class PlaybackRelay {
       else response.destroy();
       this.revoke(record.key, 'unavailable');
     };
+    record.requests.add(upstream);
     upstream.setTimeout?.(20_000, () => upstream.destroy(new Error('Sidecar timeout')));
     upstream.on('error', fail);
     response.on('close', () => { if (!response.writableEnded) upstream.destroy(); release(); });
     upstream.on('response', (sidecarResponse) => {
       if (record.direct && sidecarResponse.statusCode >= 300 && sidecarResponse.statusCode < 400) {
+        let redirectHost = null;
+        try { redirectHost = new URL(sidecarResponse.headers.location).host; } catch {}
+        this.logDiagnostic('redirect_blocked', record, { status: sidecarResponse.statusCode, redirectHost });
         sidecarResponse.resume?.();
         release();
         this.sendError(response, 502, 'The selected direct stream redirected upstream; Quicktv cannot safely preserve that redirect through this capability.');
@@ -472,12 +574,37 @@ class PlaybackRelay {
       }
 
       if (record.direct && sidecarResponse.statusCode >= 400) this.logUpstreamFailure(record, sidecarResponse, options.headers);
+      const statusCode = sidecarResponse.statusCode || 502;
+      const contentRange = sidecarResponse.headers['content-range'];
+      const contentLength = sidecarResponse.headers['content-length'];
+      const rangeLength = statusCode === 206 ? Number(contentRange?.match(/^bytes (\d+)-(\d+)\//i)?.[2]) -
+        Number(contentRange?.match(/^bytes (\d+)-(\d+)\//i)?.[1]) + 1 : null;
+      const contentLengthIsValid = typeof contentLength === 'string' && /^\d{1,15}$/.test(contentLength) &&
+        Number.isSafeInteger(Number(contentLength)) && (rangeLength === null || Number(contentLength) === rangeLength);
+      if ([206, 416].includes(statusCode) && (!validContentRange(contentRange, statusCode) ||
+        contentLength !== undefined && !contentLengthIsValid)) {
+        sidecarResponse.resume?.();
+        release();
+        this.sendError(response, 502, 'The upstream returned invalid byte-range metadata');
+        return;
+      }
+      this.logDiagnostic('upstream_response', record, {
+        status: statusCode,
+        range: typeof request.headers.range === 'string' && /^bytes=\d*-\d*$/.test(request.headers.range) ? request.headers.range : null,
+        contentRange: [206, 416].includes(statusCode) ? contentRange : null,
+        contentType: typeof sidecarResponse.headers['content-type'] === 'string' ? sidecarResponse.headers['content-type'].split(';', 1)[0].slice(0, 100) : null,
+        contentLength: contentLengthIsValid ? contentLength : null
+      });
       const headers = {};
-      for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified', 'expires']) {
+      for (const name of ['content-type', 'accept-ranges', 'etag', 'last-modified', 'expires']) {
         const value = sidecarResponse.headers[name];
         if (typeof value === 'string') headers[name] = value;
       }
+      if (contentLengthIsValid) headers['content-length'] = contentLength;
+      if ([206, 416].includes(statusCode)) headers['content-range'] = contentRange;
       headers['cache-control'] = 'private, no-store';
+      if ([401, 403].includes(sidecarResponse.statusCode)) headers['x-quicktv-playback-error'] = 'upstream_authorization';
+      else if (record.direct && [404, 410, 419].includes(sidecarResponse.statusCode)) headers['x-quicktv-playback-error'] = 'upstream_expired';
       const location = sidecarResponse.headers.location;
       if (!record.direct && typeof location === 'string') {
         const replacement = externalizeSidecarUrl(new URL(location, `http://127.0.0.1:${record.port}`).href, record);
@@ -486,7 +613,7 @@ class PlaybackRelay {
       headers['x-content-type-options'] = 'nosniff';
       headers['x-frame-options'] = 'DENY';
       headers['content-security-policy'] = "default-src 'none'; frame-ancestors 'none'";
-      response.writeHead(sidecarResponse.statusCode || 502, headers);
+      response.writeHead(statusCode, headers);
       sidecarResponse.on('error', fail);
       sidecarResponse.on('end', release);
       sidecarResponse.pipe(response);
@@ -504,5 +631,6 @@ class PlaybackRelay {
 
 module.exports = {
   PlaybackRelay, configuredOrigin, parseSidecarUrl, rewriteDashManifest,
-  safePathname, formatForPath, MAX_MANIFEST_BYTES, MAX_CAPABILITIES, DEFAULT_TTL_MS, MAX_LEASE_MS, MIN_RENEW_INTERVAL_MS, DEFAULT_VLC_USER_AGENT
+  safePathname, formatForPath, MAX_MANIFEST_BYTES, MAX_CAPABILITIES, DEFAULT_TTL_MS, MAX_LEASE_MS, MIN_RENEW_INTERVAL_MS, DEFAULT_VLC_USER_AGENT,
+  MIN_TTL_MS, MAX_TTL_MS, MAX_REVOCATIONS, configuredTtl, validContentRange
 };

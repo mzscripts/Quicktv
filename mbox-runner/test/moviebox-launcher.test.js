@@ -18,9 +18,11 @@ test('launcher uses the pinned executable, no arguments, isolated config and no 
   const child = new EventEmitter();
   child.kill = () => true;
   let invocation;
+  let started = 0;
   const resultPromise = runMoviebox({
     baseEnv: { HOME: home, TERM: 'xterm-256color', RUNNER_TEST_TOKEN: 'must-not-leak' },
     signalTarget: new EventEmitter(),
+    onStarted: () => { started += 1; },
     spawnImpl: (...args) => { invocation = args; return child; }
   });
 
@@ -40,6 +42,8 @@ test('launcher uses the pinned executable, no arguments, isolated config and no 
   assert.equal(config.auto_update, false);
   assert.equal(await fs.readFile(path.join(home, '.config', 'vlc', 'vlcrc'), 'utf8'), 'intf=dummy\nvout=dummy\naout=dummy\n');
 
+  child.emit('spawn');
+  assert.equal(started, 1, 'process start is reported only after the MovieBox process spawns');
   child.emit('exit', 0, null);
   assert.deepEqual(await resultPromise, { code: 0, signal: null, error: null, stopping: false });
 });
@@ -61,4 +65,17 @@ test('SIGTERM is forwarded to the MovieBox child and resolves the launcher after
   assert.deepEqual(await resultPromise, { code: null, signal: 'SIGTERM', error: null, stopping: true });
   assert.deepEqual(killedWith, ['SIGTERM']);
   assert.equal(signals.listenerCount('SIGTERM'), 0);
+});
+
+test('a missing MovieBox executable is returned as a launch failure for the recovery UI', async (t) => {
+  const home = await makeHome();
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const failure = Object.assign(new Error('not found'), { code: 'ENOENT' });
+  const result = await runMoviebox({
+    baseEnv: { HOME: home },
+    signalTarget: new EventEmitter(),
+    spawnImpl: () => { throw failure; }
+  });
+  assert.equal(result.error, failure);
+  assert.equal(result.code, null);
 });

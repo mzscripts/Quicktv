@@ -16,7 +16,7 @@ test('playback events go only to the owning authenticated session and stop after
   assert.equal(service.sendPlaybackEvent(sessionA, first), true);
   assert.equal(service.sendPlaybackEvent(sessionA, second), false);
   assert.equal(service.sendPlaybackEvent(sessionB, first), false);
-  assert.equal(framesA.length, 2);
+  assert.equal(framesA.length, 3);
   // A direct MP4 capture becomes a same-origin capability so the browser can play it.
   assert.equal(framesA[0].type, 'playback_ready');
   assert.equal(framesA[0].source, 'quicktv_relay');
@@ -24,11 +24,15 @@ test('playback events go only to the owning authenticated session and stop after
   assert.match(framesA[0].url, /^http:\/\/localhost:3000\/playback\/[A-Za-z0-9_-]{43}\/video\.mp4$/);
   assert.doesNotMatch(JSON.stringify(framesA[0]), /sig=|media\.example/);
   assert.ok(Date.parse(framesA[0].expires_at) > Date.now());
+  assert.equal(framesA[1].type, 'playback_revoked');
+  assert.equal(framesA[1].event_id, framesA[0].event_id);
+  assert.equal(framesA[1].reason, 'replaced');
   // Multi-file direct manifests are reported without exposing their signed upstream URL.
-  assert.equal(framesA[1].type, 'playback_unavailable');
-  assert.equal(framesA[1].reason, 'unsupported_direct_format');
-  assert.equal(framesA[1].format, 'hls');
-  assert.doesNotMatch(JSON.stringify(framesA[1]), /sig=|media\.example/);
+  assert.equal(framesA[2].type, 'playback_unavailable');
+  assert.equal(framesA[2].reason, 'unsupported_direct_format');
+  assert.equal(framesA[2].format, 'hls');
+  assert.doesNotMatch(JSON.stringify(framesA[2]), /sig=|media\.example/);
+  assert.equal(service.playbackRelay.records.size, 0, 'replacing with an unsupported format revokes the old playback');
   assert.deepEqual(framesB, []);
   sessionA.ws.readyState = 3;
   assert.equal(service.sendPlaybackEvent(sessionA, first), false);
@@ -66,7 +70,7 @@ test('StreamRelay candidates become host links without exposing loopback URL or 
   assert.ok(expiresIn > 2 * 60_000 && expiresIn <= 3 * 60_000, 'short capability expiry is renewed only through the owning terminal session');
 });
 
-test('terminal session cleanup stops its process monitor', (t) => {
+test('terminal session cleanup stops its process monitor without revoking playback', (t) => {
   const service = new TerminalService();
   t.after(() => service.shutdown());
   let stopped = false;
@@ -78,5 +82,6 @@ test('terminal session cleanup stops its process monitor', (t) => {
   service.finishSession(target, 'test_cleanup');
   assert.equal(stopped, true);
   assert.equal(service.activeSession, null);
-  assert.equal(service.playbackRelay.records.size, 0);
+  assert.equal(service.playbackRelay.records.size, 1);
+  assert.ok(service.playbackRelay.lookup(new URL(link.url).pathname.split('/')[2]));
 });

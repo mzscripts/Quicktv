@@ -19,8 +19,9 @@ const PLAYBACK_LEASE_MAX_MS = 8 * 60 * 60_000;
 const IDLE_TIMEOUT_MS = 2 * 60_000;
 const HEARTBEAT_MS = 30_000;
 const MAX_INPUT_BYTES = 64 * 1024;
-const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_WS_BUFFERED_BYTES = 64 * 1024;
+const MAX_OUTPUT_FRAME_BYTES = 16 * 1024;
+const MAX_OUTPUT_QUEUE_BYTES = 1024 * 1024;
 const MAX_INPUT_MESSAGE_BYTES = 2048;
 const MAX_COLS = 200;
 const MAX_ROWS = 80;
@@ -45,16 +46,26 @@ class TerminalService {
     this.ticketRates = new Map();
     this.openSockets = 0;
     this.activeSession = null;
+    this.sessionStarting = false;
     this.shuttingDown = false;
     this.vlcMonitor = new VlcProcessMonitor();
     this.playbackRelay = new PlaybackRelay({
-      isSessionActive: (session) => this.activeSession === session && !session.finished,
-      onActivity: (session) => { if (this.activeSession === session && !session.finished) session.lastActivityAt = Date.now(); },
+      onActivity: (session) => {
+        if (this.activeSession !== session || session.finished) return;
+        const now = Date.now();
+        session.lastActivityAt = now;
+        session.playbackStartedAt ||= now;
+        session.playbackLeaseUntil = now + this.playbackRelay.ttlMs;
+      },
       onRevoke: (session, event) => this.sendControl(session.ws, event)
     });
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
     this.heartbeat = setInterval(() => this.pingClients(), HEARTBEAT_MS);
     this.heartbeat.unref();
+    this.diagnosticsTimer = process.env.RUNNER_DIAGNOSTICS === '1'
+      ? setInterval(() => this.logDiagnostics(), 60_000)
+      : null;
+    this.diagnosticsTimer?.unref();
   }
 
   issueTicket(clientKey) {
@@ -148,12 +159,19 @@ class TerminalService {
   }
 
   async startSession(ws) {
-    if (this.shuttingDown || this.activeSession || ws.readyState !== WebSocket.OPEN) {
+    if (this.shuttingDown || this.activeSession || this.sessionStarting || ws.readyState !== WebSocket.OPEN) {
       ws.close(1013, 'Terminal service is unavailable');
       return;
     }
-    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'mbox-terminal-'));
+    this.sessionStarting = true;
+    let home;
+    try { home = await fs.mkdtemp(path.join(os.tmpdir(), 'mbox-terminal-')); }
+    catch (error) {
+      this.sessionStarting = false;
+      throw error;
+    }
     if (this.shuttingDown || this.activeSession || ws.readyState !== WebSocket.OPEN) {
+      this.sessionStarting = false;
       await fs.rm(home, { recursive: true, force: true });
       ws.close(1013, 'Terminal service is unavailable');
       return;
@@ -168,9 +186,10 @@ class TerminalService {
     };
     const session = {
       ws, home, pty: null, startedAt: Date.now(), lastActivityAt: Date.now(),
-      inputBytes: 0, outputBytes: 0, finished: false, timers: []
+      inputBytes: 0, finished: false, timers: [], outputQueue: [], queuedOutputBytes: 0, sendingOutput: false
     };
     this.activeSession = session;
+    this.sessionStarting = false;
     try {
       // Fixed Node executable and fixed console entrypoint: no shell or client-selected command is spawned.
       session.pty = pty.spawn(process.execPath, [path.join(__dirname, '../terminal/console.js')], {
@@ -207,16 +226,7 @@ class TerminalService {
 
     session.pty.onData((data) => {
       if (session.finished || ws.readyState !== WebSocket.OPEN) return;
-      const bytes = Buffer.byteLength(data);
-      session.outputBytes += bytes;
-      const frame = jsonMessage({ type: 'output', data });
-      if (session.outputBytes > MAX_OUTPUT_BYTES || ws.bufferedAmount + Buffer.byteLength(frame) > MAX_WS_BUFFERED_BYTES) {
-        this.finishSession(session, 'output_limit');
-        return;
-      }
-      ws.send(frame, (error) => {
-        if (error) this.finishSession(session, 'socket_error');
-      });
+      this.queueTerminalOutput(session, data);
     });
     session.pty.onExit(({ exitCode, signal }) => {
       this.finishSession(session, 'process_exit', { exitCode, signal });
@@ -278,13 +288,12 @@ class TerminalService {
       if (message.active) {
         const lease = this.playbackRelay.renew(session, message.event_id);
         if (lease) {
-          session.playbackStartedAt ||= Date.now();
-          session.playbackLeaseUntil = Date.now() + this.playbackRelay.ttlMs;
-          session.lastActivityAt = Date.now();
+            this.playbackRelay.onActivity(session);
           this.sendControl(session.ws, { type: 'playback_lease', event_id: message.event_id, ...lease });
         }
       } else {
         this.playbackRelay.revokeEvent(session, message.event_id, 'playback_ended');
+          if (session.currentPlaybackEventId === message.event_id) session.currentPlaybackEventId = null;
         session.playbackLeaseUntil = 0;
       }
       return;
@@ -311,16 +320,25 @@ class TerminalService {
       // (never onto the session, so a later playback cannot inherit them) and are stripped from
       // anything forwarded to the browser.
       const { httpReferrer, httpUserAgent, ...publicEvent } = event;
+      if (['playback_candidate', 'playback_ready', 'playback_unavailable'].includes(event.type)) {
+        const previousEventId = session.currentPlaybackEventId;
+        if (previousEventId) this.playbackRelay.revokeEvent(session, previousEventId, 'replaced');
+        session.currentPlaybackEventId = null;
+      }
       if (event.type === 'playback_candidate') {
         const link = this.playbackRelay.register(session, event.sidecar_url, { captured_at: event.captured_at });
         if (!link) this.sendControl(session.ws, { type: 'playback_unavailable', event_id: event.event_id, source: event.source, reason: 'relay_unavailable', captured_at: event.captured_at });
-        else this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'moviebox_streamrelay' });
+        else {
+          session.currentPlaybackEventId = link.event_id;
+          this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'moviebox_streamrelay' });
+        }
         return Boolean(link);
       }
       // Only single-file direct captures can be relayed without inventing a manifest proxy.
       if (event.type === 'playback_ready' && typeof event.url === 'string') {
         const link = this.playbackRelay.registerDirect(session, event.url, { captured_at: event.captured_at, httpReferrer, httpUserAgent });
         if (link) {
+          session.currentPlaybackEventId = link.event_id;
           this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'quicktv_relay' });
           return true;
         }
@@ -345,18 +363,85 @@ class TerminalService {
   finishSession(session, reason, exit = null) {
     if (!session || session.finished) return;
     session.finished = true;
+    if (process.env.RUNNER_DIAGNOSTICS === '1') {
+      process.stdout.write(`[runner-diagnostics] terminal_session_end ${JSON.stringify({
+        reason, durationMs: Date.now() - session.startedAt, exitCode: exit?.exitCode ?? null, signal: exit?.signal ?? null
+      })}\n`);
+    }
     for (const timer of session.timers) clearTimeout(timer);
     this.vlcMonitor.stopSession(session);
-    this.playbackRelay.revokeSession(session);
     if (session.pty) {
       try { session.pty.kill(); } catch {}
     }
+
     if (this.activeSession === session) this.activeSession = null;
     if (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING) {
       this.sendControl(session.ws, { type: 'terminated', reason, ...(exit || {}) });
       if (session.ws.readyState === WebSocket.OPEN) session.ws.close(1000, reason.slice(0, 120));
     }
     fs.rm(session.home, { recursive: true, force: true }).catch(() => {});
+  }
+
+  queueTerminalOutput(session, output) {
+    let chunk = '';
+    let bytes = 0;
+    for (const character of output) {
+      const characterBytes = Buffer.byteLength(character);
+      if (bytes + characterBytes > MAX_OUTPUT_FRAME_BYTES && chunk) {
+        this.enqueueOutputChunk(session, chunk, bytes);
+        chunk = '';
+        bytes = 0;
+      }
+      chunk += character;
+      bytes += characterBytes;
+    }
+    if (chunk) this.enqueueOutputChunk(session, chunk, bytes);
+    this.flushTerminalOutput(session);
+  }
+
+  enqueueOutputChunk(session, data, bytes) {
+    if (session.finished) return;
+    if (session.queuedOutputBytes + bytes > MAX_OUTPUT_QUEUE_BYTES) {
+      this.finishSession(session, 'output_backpressure');
+      return;
+    }
+    session.outputQueue.push({ data, bytes });
+    session.queuedOutputBytes += bytes;
+  }
+
+  flushTerminalOutput(session) {
+    if (session.finished || session.sendingOutput || session.ws.readyState !== WebSocket.OPEN) return;
+    while (session.outputQueue.length && session.ws.bufferedAmount < MAX_WS_BUFFERED_BYTES) {
+      const item = session.outputQueue.shift();
+      session.queuedOutputBytes -= item.bytes;
+      session.sendingOutput = true;
+      session.ws.send(jsonMessage({ type: 'output', data: item.data }), (error) => {
+        session.sendingOutput = false;
+        if (error) {
+          this.finishSession(session, 'socket_error');
+          return;
+        }
+        this.flushTerminalOutput(session);
+      });
+      if (session.ws.bufferedAmount >= MAX_WS_BUFFERED_BYTES) return;
+    }
+  }
+
+  logDiagnostics() {
+    const memory = process.memoryUsage();
+    const session = this.activeSession;
+    const observedVlcProcesses = [...this.vlcMonitor.sessions].reduce((count, record) => count + record.seen.size, 0);
+    process.stdout.write(`[runner-diagnostics] resources ${JSON.stringify({
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+      externalBytes: memory.external,
+      webSocketClients: this.wss.clients.size,
+      terminalPtys: session?.pty ? 1 : 0,
+      terminalOutputQueuedBytes: session?.queuedOutputBytes || 0,
+      observedVlcProcesses,
+      playbackSessions: this.playbackRelay.records.size,
+      upstreamRequests: this.playbackRelay.activeRequests
+    })}\n`);
   }
 
   pingClients() {
@@ -375,6 +460,7 @@ class TerminalService {
     this.shuttingDown = true;
     this.vlcMonitor.shutdown();
     clearInterval(this.heartbeat);
+    if (this.diagnosticsTimer) clearInterval(this.diagnosticsTimer);
     this.tickets.clear();
     if (this.activeSession) this.finishSession(this.activeSession, 'server_shutdown');
     for (const ws of this.wss.clients) {

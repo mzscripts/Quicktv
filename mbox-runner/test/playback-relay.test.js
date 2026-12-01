@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const http = require('node:http');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
 const { PlaybackRelay, configuredOrigin, parseSidecarUrl, rewriteDashManifest } = require('../src/terminal/playback-relay');
@@ -120,7 +121,7 @@ test('only a loopback MovieBox sidecar with its HTTP media route can register', 
   ]) assert.equal(parseSidecarUrl(invalid), null, invalid);
 });
 
-test('unknown, expired, ended-session, wrong-host and unsafe methods never reach the sidecar', async () => {
+test('unknown, expired, wrong-host and unsafe methods never reach the sidecar', async () => {
   const { relay, link, session, requests } = setup();
   const token = new URL(link.url).pathname.split('/')[2];
   const unknown = await fetchThrough(relay, `http://localhost:3000/playback/${'x'.repeat(43)}/https/cdn.example/a.mpd`);
@@ -133,9 +134,10 @@ test('unknown, expired, ended-session, wrong-host and unsafe methods never reach
   assert.equal(badMethod.response.status, 405);
   assert.equal(requests.length, 0);
   session.finished = true;
-  const ended = await fetchThrough(relay, link.url);
-  assert.equal(ended.response.status, 410);
-  assert.equal(relay.lookup(token), null);
+  const renewed = await fetchThrough(relay, `http://localhost:3000/playback/${token}/renew`, { method: 'POST' });
+  assert.equal(renewed.response.status, 200, 'the playback capability remains independent of terminal lifetime');
+  assert.ok(JSON.parse(await renewed.body).expires_at);
+  assert.ok(relay.lookup(token));
 });
 
 test('forwards DASH requests to the exact local sidecar and rewrites absolute segment and initialization URLs', async () => {
@@ -187,7 +189,7 @@ test('upstream HTTP 428 remains a 428 with safe response headers and no secret h
   assert.equal(await result.body, '{"status":428}\n');
   assert.equal(result.response.status, 428, 'Quicktv must preserve the upstream failure status');
   assert.equal(result.response.headers['content-type'], 'application/problem+json');
-  assert.equal(result.response.headers['content-range'], 'bytes 0-99/1000');
+  assert.equal(result.response.headers['content-range'], undefined, 'range metadata is only forwarded for valid 206/416 responses');
   assert.equal(result.response.headers['accept-ranges'], 'bytes');
   assert.equal(result.response.headers['set-cookie'], undefined);
   assert.equal(result.response.headers['www-authenticate'], undefined);
@@ -286,6 +288,94 @@ test('forwards HEAD and Range response headers and streams media chunks without 
   assert.equal(requests[1].options.method, 'HEAD');
   respond(requests[1], { statusCode: 200, headers: { 'content-type': 'video/mp4', 'content-length': '123' } });
   assert.equal(await head.body, '');
+});
+
+test('real local StreamRelay requests honor full, open-ended, suffix and unsatisfiable byte ranges', async (t) => {
+  const media = Buffer.from(Array.from({ length: 256 }, (_, index) => index));
+  const sidecar = http.createServer((request, response) => {
+    const header = request.headers.range;
+    if (!header) {
+      response.writeHead(200, { 'content-type': 'video/mp4', 'content-length': media.length, 'accept-ranges': 'bytes' });
+      if (request.method === 'HEAD') response.end();
+      else response.end(media);
+      return;
+    }
+    const match = header.match(/^bytes=(\d*)-(\d*)$/);
+    if (!match || (!match[1] && !match[2])) {
+      response.writeHead(416, { 'content-range': `bytes */${media.length}` });
+      response.end();
+      return;
+    }
+    let start = match[1] ? Number(match[1]) : Math.max(0, media.length - Number(match[2]));
+    let end = match[2] && match[1] ? Number(match[2]) : media.length - 1;
+    if (start >= media.length || end < start) {
+      response.writeHead(416, { 'content-range': `bytes */${media.length}` });
+      response.end();
+      return;
+    }
+    end = Math.min(end, media.length - 1);
+    const body = media.subarray(start, end + 1);
+    response.writeHead(206, {
+      'content-type': 'video/mp4',
+      'content-length': body.length,
+      'content-range': `bytes ${start}-${end}/${media.length}`,
+      'accept-ranges': 'bytes'
+    });
+    response.end(body);
+  });
+  sidecar.listen(0, '127.0.0.1');
+  await new Promise((resolve) => sidecar.once('listening', resolve));
+  t.after(() => new Promise((resolve, reject) => sidecar.close((error) => error ? reject(error) : resolve())));
+
+  const relayServer = http.createServer((request, response) => relay.handle(request, response));
+  relayServer.listen(0, '127.0.0.1');
+  await new Promise((resolve) => relayServer.once('listening', resolve));
+  t.after(() => new Promise((resolve, reject) => relayServer.close((error) => error ? reject(error) : resolve())));
+  const origin = `http://127.0.0.1:${relayServer.address().port}`;
+  const relay = new PlaybackRelay({ origin });
+  const link = relay.register(
+    { finished: false },
+    `http://127.0.0.1:${sidecar.address().port}/https/cdn.example/movie.mp4`
+  );
+  const fetchRange = (range) => fetch(link.url, { headers: range ? { range } : {} });
+
+  const full = await fetchRange(null);
+  assert.equal(full.status, 200);
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), media);
+
+  for (const [range, start, end] of [
+    ['bytes=32-63', 32, 63],
+    ['bytes=240-', 240, 255],
+    ['bytes=-12', 244, 255]
+  ]) {
+    const partial = await fetchRange(range);
+    assert.equal(partial.status, 206, range);
+    assert.equal(partial.headers.get('accept-ranges'), 'bytes');
+    assert.equal(partial.headers.get('content-range'), `bytes ${start}-${end}/${media.length}`);
+    assert.equal(Number(partial.headers.get('content-length')), end - start + 1);
+    assert.deepEqual(Buffer.from(await partial.arrayBuffer()), media.subarray(start, end + 1));
+  }
+
+  const unsatisfiable = await fetchRange('bytes=999-');
+  assert.equal(unsatisfiable.status, 416);
+  assert.equal(unsatisfiable.headers.get('content-range'), `bytes */${media.length}`);
+});
+
+test('rejects malformed Content-Range and mismatched partial Content-Length metadata', async () => {
+  for (const headers of [
+    { 'content-range': 'bytes 100-199/150' },
+    { 'content-range': 'bytes 100-105/1000', 'content-length': '5' }
+  ]) {
+    const { relay, link, requests } = setup();
+    const pending = await fetchThrough(relay, link.url.replace('index.mpd', 'movie.m4s'), { headers: { range: 'bytes=100-199' } });
+    const response = new PassThrough();
+    response.statusCode = 206;
+    response.headers = { 'content-type': 'video/mp4', ...headers };
+    requests[0].emit('response', response);
+    response.end('partial response');
+    assert.equal(pending.response.status, 502);
+    assert.match(await pending.body, /invalid byte-range metadata/i);
+  }
 });
 
 test('rejects unregistered loopback references in MPDs and rejects invalid production origins', () => {
@@ -392,6 +482,41 @@ test('direct upstream redirects are rejected without forwarding a signed Locatio
   assert.equal(result.response.status, 502);
   assert.doesNotMatch(JSON.stringify(result.response.headers), /other\.example|redirect-secret/);
   assert.match(body, /redirected upstream/);
+});
+
+test('opt-in playback diagnostics omit signed URLs, query secrets, authorization challenges and referrer values', async () => {
+  const logs = [];
+  const relay = new PlaybackRelay({
+    origin: 'http://localhost:3000',
+    debug: true,
+    logger: {
+      info: (...args) => logs.push(args),
+      warn: (...args) => logs.push(args)
+    },
+    httpRequest: () => { throw new Error('not used'); }
+  });
+  const session = { finished: false };
+  const link = relay.registerDirect(session, 'https://cdn.example/movie.mp4?token=signed-secret');
+  const record = [...relay.records.values()][0];
+  assert.ok(link);
+  const response = new PassThrough();
+  response.statusCode = 403;
+  response.headers = {
+    'content-type': 'text/plain',
+    'www-authenticate': 'Bearer private-challenge'
+  };
+  relay.logUpstreamFailure(record, response, {
+    'user-agent': 'VLC/3.0',
+    referer: 'https://origin.example/watch?sig=referrer-secret',
+    range: 'bytes=0-10'
+  });
+  response.end('denied https://cdn.example/movie.mp4?signature=body-secret');
+  await new Promise((resolve) => response.once('end', resolve));
+  const serialized = JSON.stringify(logs);
+  assert.doesNotMatch(serialized, /signed-secret|referrer-secret|private-challenge|body-secret|https:\/\/cdn\.example\/movie\.mp4/);
+  assert.match(serialized, /session_created/);
+  assert.match(serialized, /upstream refused direct fetch/);
+  assert.match(serialized, /\.mp4/);
 });
 
 test('valid relay requests refresh activity for the owning terminal session', async () => {

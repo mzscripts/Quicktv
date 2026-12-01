@@ -147,6 +147,29 @@ test('ticket is redeemed once and starts only the fixed terminal console', async
   assert.equal(app.terminal.activeSession, null);
 });
 
+test('simultaneous authenticated reconnects can create only one PTY session', async () => {
+  const tickets = await Promise.all([issueTicket(), issueTicket()]);
+  const sockets = [new WebSocket(wsUrl), new WebSocket(wsUrl)];
+  await Promise.all(sockets.map((ws) => once(ws, 'open')));
+  const ready = sockets.map((ws) => waitMessage(ws, (message) => message.type === 'ready'));
+  ready.forEach((promise) => promise.catch(() => {}));
+  const closed = sockets.map(waitClose);
+  sockets.forEach((ws, index) => ws.send(JSON.stringify({ type: 'auth', ticket: tickets[index].body.ticket })));
+
+  const winnerIndex = await Promise.race(ready.map((promise, index) => promise.then(() => index)));
+  const loserIndex = 1 - winnerIndex;
+  assert.ok(app.terminal.activeSession?.pty);
+  assert.equal(app.terminal.sessionStarting, false);
+  const [closeCode] = await closed[loserIndex];
+  assert.ok([1013, 4409].includes(closeCode));
+
+  const terminated = waitMessage(sockets[winnerIndex], (message) => message.type === 'terminated');
+  sockets[winnerIndex].send(JSON.stringify({ type: 'terminate' }));
+  await terminated;
+  await closed[winnerIndex];
+  assert.equal(app.terminal.activeSession, null);
+});
+
 test('invalid messages close the authenticated session and clean up its PTY', async () => {
   const { body } = await issueTicket();
   const ws = await connect(body.ticket);
@@ -189,4 +212,35 @@ test('service shutdown terminates its active PTY session', async () => {
   app.terminal.shutdown();
   await closed;
   assert.equal(app.terminal.activeSession, null);
+});
+
+test('terminal output frames are bounded and cumulative output does not terminate a healthy session', async (t) => {
+  const service = new (require('../src/services/terminal').TerminalService)();
+  t.after(() => service.shutdown());
+  const frames = [];
+  const ws = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send(frame, callback) {
+      const size = Buffer.byteLength(frame);
+      this.bufferedAmount += size;
+      frames.push(JSON.parse(frame));
+      setImmediate(() => {
+        this.bufferedAmount -= size;
+        callback?.();
+      });
+    },
+    close() { this.readyState = WebSocket.CLOSED; }
+  };
+  const session = {
+    finished: false, ws, timers: [], outputQueue: [], queuedOutputBytes: 0,
+    sendingOutput: false, home: '/tmp/mbox-terminal-output-test'
+  };
+  service.activeSession = session;
+  service.queueTerminalOutput(session, 'x'.repeat(256 * 1024));
+  while (session.outputQueue.length || session.sendingOutput) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.equal(session.finished, false);
+  assert.ok(frames.length > 1);
+  assert.ok(frames.every((frame) => Buffer.byteLength(frame.data) <= 16 * 1024));
+  assert.equal(frames.map((frame) => frame.data).join('').length, 256 * 1024);
 });

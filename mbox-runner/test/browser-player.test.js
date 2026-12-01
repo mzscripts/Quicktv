@@ -132,6 +132,16 @@ test('DASH 428 errors report only sanitized status and allowlisted response head
   }
 });
 
+test('DASH authorization and expired-upstream errors are reported distinctly', async () => {
+  const { player, status, dashes } = await harness({
+    fetchImpl: () => new Promise(() => {}),
+    dashEvents: { error: 'dash-error' }
+  });
+  player.load({ url: RELAY_URL, format: 'dash' });
+  dashes[0].emit('dash-error', { event: { request: { status: 403 } } });
+  assert.equal(status.textContent, 'The upstream source rejected playback authorization.');
+});
+
 test('an MP4 capture uses the native video element and never initializes dashjs', async () => {
   const { player, video, status, dashes } = await harness();
   assert.equal(player.load({ event_id: 'one', url: MP4_URL, format: 'mp4', captured_at: '2026-12-01T12:00:00.000Z' }), true);
