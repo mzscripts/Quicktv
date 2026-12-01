@@ -15,6 +15,7 @@ const MAX_CONNECTIONS = 4;
 const MAX_TICKETS_PER_IP_PER_MINUTE = 10;
 const AUTH_TIMEOUT_MS = 5_000;
 const SESSION_TIMEOUT_MS = 10 * 60_000;
+const PLAYBACK_LEASE_MAX_MS = 8 * 60 * 60_000;
 const IDLE_TIMEOUT_MS = 2 * 60_000;
 const HEARTBEAT_MS = 30_000;
 const MAX_INPUT_BYTES = 64 * 1024;
@@ -23,6 +24,12 @@ const MAX_WS_BUFFERED_BYTES = 64 * 1024;
 const MAX_INPUT_MESSAGE_BYTES = 2048;
 const MAX_COLS = 200;
 const MAX_ROWS = 80;
+
+function activePlaybackTimeoutDelay(session, now = Date.now()) {
+  const playbackLimit = session.playbackStartedAt && session.playbackStartedAt + PLAYBACK_LEASE_MAX_MS;
+  if (!playbackLimit || session.playbackLeaseUntil <= now || now >= playbackLimit) return null;
+  return Math.max(1, Math.min(session.playbackLeaseUntil, playbackLimit) - now);
+}
 
 function ticketDigest(ticket) {
   return crypto.createHash('sha256').update(ticket).digest('hex');
@@ -180,7 +187,14 @@ class TerminalService {
       id.unref();
       session.timers.push(id);
     };
-    timer(() => this.finishSession(session, 'session_timeout'), SESSION_TIMEOUT_MS);
+    const absoluteCheck = () => {
+      if (session.finished) return;
+      const now = Date.now();
+      const extension = activePlaybackTimeoutDelay(session, now);
+      if (extension !== null) timer(absoluteCheck, extension);
+      else this.finishSession(session, 'session_timeout');
+    };
+    timer(absoluteCheck, SESSION_TIMEOUT_MS);
     const idleCheck = () => {
       if (session.finished) return;
       if (Date.now() - session.lastActivityAt >= IDLE_TIMEOUT_MS) {
@@ -256,6 +270,25 @@ class TerminalService {
       this.finishSession(session, 'client_terminated');
       return;
     }
+    if (message.type === 'playback_lease') {
+      if (typeof message.event_id !== 'string' || message.event_id.length > 64 || typeof message.active !== 'boolean') {
+        this.protocolError(session, 'Invalid playback lease');
+        return;
+      }
+      if (message.active) {
+        const lease = this.playbackRelay.renew(session, message.event_id);
+        if (lease) {
+          session.playbackStartedAt ||= Date.now();
+          session.playbackLeaseUntil = Date.now() + this.playbackRelay.ttlMs;
+          session.lastActivityAt = Date.now();
+          this.sendControl(session.ws, { type: 'playback_lease', event_id: message.event_id, ...lease });
+        }
+      } else {
+        this.playbackRelay.revokeEvent(session, message.event_id, 'playback_ended');
+        session.playbackLeaseUntil = 0;
+      }
+      return;
+    }
     this.protocolError(session, 'Unknown message type');
   }
 
@@ -274,13 +307,32 @@ class TerminalService {
     if (!session || session.finished || this.activeSession !== session || session.ws.readyState !== WebSocket.OPEN) return false;
     if (!event || !['playback_candidate', 'playback_ready', 'playback_unavailable'].includes(event.type)) return false;
     try {
+      // VLC's request headers are relay-internal. They go to the one capability they belong to
+      // (never onto the session, so a later playback cannot inherit them) and are stripped from
+      // anything forwarded to the browser.
+      const { httpReferrer, httpUserAgent, ...publicEvent } = event;
       if (event.type === 'playback_candidate') {
         const link = this.playbackRelay.register(session, event.sidecar_url, { captured_at: event.captured_at });
         if (!link) this.sendControl(session.ws, { type: 'playback_unavailable', event_id: event.event_id, source: event.source, reason: 'relay_unavailable', captured_at: event.captured_at });
         else this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'moviebox_streamrelay' });
         return Boolean(link);
       }
-      this.sendControl(session.ws, event);
+      // Only single-file direct captures can be relayed without inventing a manifest proxy.
+      if (event.type === 'playback_ready' && typeof event.url === 'string') {
+        const link = this.playbackRelay.registerDirect(session, event.url, { captured_at: event.captured_at, httpReferrer, httpUserAgent });
+        if (link) {
+          this.sendControl(session.ws, { type: 'playback_ready', ...link, source: 'quicktv_relay' });
+          return true;
+        }
+      }
+      if (event.type === 'playback_ready' && typeof event.url === 'string') {
+        this.sendControl(session.ws, {
+          type: 'playback_unavailable', event_id: event.event_id, source: event.source,
+          reason: 'unsupported_direct_format', format: event.format || 'unknown', captured_at: event.captured_at
+        });
+        return false;
+      }
+      this.sendControl(session.ws, publicEvent);
       return true;
     }
     catch { return false; }
@@ -339,4 +391,4 @@ class TerminalService {
   }
 }
 
-module.exports = { TerminalService };
+module.exports = { TerminalService, SESSION_TIMEOUT_MS, IDLE_TIMEOUT_MS, PLAYBACK_LEASE_MAX_MS, activePlaybackTimeoutDelay };

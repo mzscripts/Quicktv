@@ -18,6 +18,12 @@
       <div id="terminal" class="terminal" aria-label="Remote terminal"></div>
       <p class="terminal-hint">Click the terminal to focus · Ctrl-] ends session</p>
     </section>
+    <section class="player-section" id="player-section" aria-labelledby="player-title" hidden>
+      <div class="section-heading"><div><p class="eyebrow">BROWSER PLAYER</p><h2 id="player-title">Now playing</h2></div></div>
+      <video id="player-video" class="player-video" controls playsinline preload="metadata"></video>
+      <p id="player-status" class="player-status" role="status" aria-live="polite" data-tone="info">Waiting for a captured stream.</p>
+      <button id="player-play" class="player-play" type="button" hidden>Play</button>
+    </section>
     <section class="playback-section" aria-labelledby="playback-title">
       <div class="section-heading"><div><p class="eyebrow">CAPTURED FROM VLC</p><h2 id="playback-title">Playback URLs</h2></div><span id="playback-count" class="count">0</span></div>
       <p id="empty" class="empty">No playback URLs captured in this session yet.</p>

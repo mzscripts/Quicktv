@@ -30,7 +30,7 @@ async function serveStatic(pathname, response) {
     response.writeHead(200, {
       'content-type': entry[1], 'content-length': body.length, 'cache-control': 'no-cache',
       'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
-      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'",
       'permissions-policy': 'camera=(), microphone=(), geolocation=()'
     });
     response.end(body);
@@ -84,6 +84,9 @@ function readJson(request, limit = 1024) {
 
 function createRunnerServer({ openAccessMode = OPEN_ACCESS_MODE } = {}) {
   const terminal = new TerminalService();
+  if (!terminal.playbackRelay.origin) {
+    process.stderr.write('Browser playback relay is disabled: set PLAYBACK_PUBLIC_ORIGIN to the address you open this page at\n');
+  }
   const server = http.createServer(async (request, response) => {
   const started = Date.now();
   let url;

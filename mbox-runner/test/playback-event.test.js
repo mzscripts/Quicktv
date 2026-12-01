@@ -14,9 +14,21 @@ test('playback events go only to the owning authenticated session and stop after
   const first = { type: 'playback_ready', event_id: 'one', source: 'vlc_process', url: 'https://media.example/video.mp4?sig=a%2Fb', format: 'mp4', captured_at: '2026-12-01T12:00:00.000Z' };
   const second = { ...first, event_id: 'two', url: 'https://media.example/next.m3u8?sig=two', format: 'hls' };
   assert.equal(service.sendPlaybackEvent(sessionA, first), true);
-  assert.equal(service.sendPlaybackEvent(sessionA, second), true);
+  assert.equal(service.sendPlaybackEvent(sessionA, second), false);
   assert.equal(service.sendPlaybackEvent(sessionB, first), false);
-  assert.deepEqual(framesA, [first, second]);
+  assert.equal(framesA.length, 2);
+  // A direct MP4 capture becomes a same-origin capability so the browser can play it.
+  assert.equal(framesA[0].type, 'playback_ready');
+  assert.equal(framesA[0].source, 'quicktv_relay');
+  assert.equal(framesA[0].format, 'mp4');
+  assert.match(framesA[0].url, /^http:\/\/localhost:3000\/playback\/[A-Za-z0-9_-]{43}\/video\.mp4$/);
+  assert.doesNotMatch(JSON.stringify(framesA[0]), /sig=|media\.example/);
+  assert.ok(Date.parse(framesA[0].expires_at) > Date.now());
+  // Multi-file direct manifests are reported without exposing their signed upstream URL.
+  assert.equal(framesA[1].type, 'playback_unavailable');
+  assert.equal(framesA[1].reason, 'unsupported_direct_format');
+  assert.equal(framesA[1].format, 'hls');
+  assert.doesNotMatch(JSON.stringify(framesA[1]), /sig=|media\.example/);
   assert.deepEqual(framesB, []);
   sessionA.ws.readyState = 3;
   assert.equal(service.sendPlaybackEvent(sessionA, first), false);
@@ -51,7 +63,7 @@ test('StreamRelay candidates become host links without exposing loopback URL or 
   assert.match(frames[0].url, /^http:\/\/localhost:3000\/playback\//);
   assert.doesNotMatch(JSON.stringify(frames[0]), /127\.0\.0\.1|34545|private-upstream-signature|internal/);
   const expiresIn = Date.parse(frames[0].expires_at) - Date.now();
-  assert.ok(expiresIn > 9 * 60_000 && expiresIn <= 10 * 60_000, 'expiry is included for the browser');
+  assert.ok(expiresIn > 2 * 60_000 && expiresIn <= 3 * 60_000, 'short capability expiry is renewed only through the owning terminal session');
 });
 
 test('terminal session cleanup stops its process monitor', (t) => {

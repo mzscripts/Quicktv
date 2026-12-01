@@ -57,8 +57,10 @@ export function appendPlayback(message, { document, window, clipboard, playbackL
 export function appendUnavailable(message, { document, playbackList, onCount }) {
   const card = document.createElement('li');
   card.className = 'playback-card playback-unavailable';
-  card.textContent = message.reason === 'relay_unavailable'
-    ? 'Playback started, but a host-accessible VLC link could not be created.'
+  card.textContent = message.reason === 'unsupported_direct_format'
+    ? `Quicktv captured a ${message.format || 'unknown'} stream, but cannot safely relay this direct multi-file or unsupported format. The selected source was not changed.`
+    : message.reason === 'relay_unavailable'
+    ? 'Playback started, but Quicktv could not create a browser-safe playback link. Set PLAYBACK_PUBLIC_ORIGIN to the address you open this page at, then reconnect.'
     : 'Playback URL is unavailable for this stream.';
   const date = new Date(message.captured_at);
   if (!Number.isNaN(date.getTime())) {

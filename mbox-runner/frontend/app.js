@@ -1,6 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { appendPlayback as renderPlayback, appendUnavailable as renderUnavailable } from './playback.mjs';
+import { createPlayer } from './player.mjs';
+import dashjs from 'dashjs';
 import './styles.css';
 
 const connection = document.querySelector('#connection');
@@ -8,6 +10,38 @@ const terminalElement = document.querySelector('#terminal');
 const playbackList = document.querySelector('#playbacks');
 const playbackCount = document.querySelector('#playback-count');
 const empty = document.querySelector('#empty');
+const playerSection = document.querySelector('#player-section');
+const playerVideo = document.querySelector('#player-video');
+const playerStatus = document.querySelector('#player-status');
+const playerPlay = document.querySelector('#player-play');
+
+const player = createPlayer({
+  video: playerVideo, status: playerStatus, playButton: playerPlay,
+  createDashPlayer: () => dashjs.MediaPlayer().create(),
+  errorEvent: dashjs.MediaPlayer.events.ERROR,
+  dashEvents: {
+    error: dashjs.MediaPlayer.events.ERROR,
+    manifestLoaded: dashjs.MediaPlayer.events.MANIFEST_LOADED,
+    fragmentCompleted: dashjs.MediaPlayer.events.FRAGMENT_LOADING_COMPLETED,
+    trackRendered: dashjs.MediaPlayer.events.TRACK_CHANGE_RENDERED,
+    qualityRendered: dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED
+  },
+  onLifecycle: (eventId, active) => playbackLease(eventId, active)
+});
+let playbackEvent = null;
+const playbackLeaseTimers = new Map();
+
+function playbackLease(eventId, active) {
+  if (!eventId) return;
+  clearInterval(playbackLeaseTimers.get(eventId));
+  playbackLeaseTimers.delete(eventId);
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const sendLease = (isActive) => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'playback_lease', event_id: eventId, active: isActive }));
+  };
+  sendLease(active);
+  if (active) playbackLeaseTimers.set(eventId, setInterval(() => sendLease(true), 60_000));
+}
 
 const MAX_INPUT_FRAME_BYTES = 1800;
 const MAX_INPUT_QUEUE_BYTES = 64 * 1024;
@@ -66,11 +100,18 @@ function setState(nextState, message) {
 function clearPlaybackLinks() {
   for (const timer of playbackExpiryTimers.values()) clearTimeout(timer);
   playbackExpiryTimers.clear();
+  for (const timer of playbackLeaseTimers.values()) clearInterval(timer);
+  playbackLeaseTimers.clear();
   playbackCards.clear();
   playbackList.replaceChildren();
   capturedCount = 0;
   playbackCount.textContent = '0';
   empty.hidden = false;
+  playbackEvent = null;
+  player.stop();
+  playerSection.hidden = true;
+  playerStatus.dataset.tone = 'info';
+  playerStatus.textContent = 'Waiting for a captured stream.';
 }
 
 function clearSessionState({ clearTerminal = true } = {}) {
@@ -92,6 +133,15 @@ function appendPlayback(message) {
     const timer = setTimeout(() => removePlaybackCard(message.event_id), Math.max(0, delay));
     playbackExpiryTimers.set(message.event_id, timer);
   }
+}
+
+function startPlayback(message) {
+  playerSection.hidden = false;
+  const started = player.load(message);
+  playbackEvent = started ? message.event_id : null;
+  console.debug('[quicktv-playback] player-section', {
+    visible: !playerSection.hidden, format: message.format || null, source: message.source || null, started
+  });
 }
 
 function appendUnavailable(message) {
@@ -228,11 +278,23 @@ function handleServerMessage(event, connectionGeneration) {
   } else if (message.type === 'output' && typeof message.data === 'string') {
     term.write(message.data);
   } else if (message.type === 'playback_ready' && typeof message.url === 'string') {
+    console.debug('[quicktv-playback] event', {
+      type: message.type, format: message.format || null, source: message.source || null, hasUrl: true, eventId: message.event_id || null
+    });
     appendPlayback(message);
+    startPlayback(message);
   } else if (message.type === 'playback_unavailable') {
     appendUnavailable(message);
   } else if (message.type === 'playback_revoked' && typeof message.event_id === 'string') {
     removePlaybackCard(message.event_id);
+    if (playbackEvent === message.event_id) {
+      playbackEvent = null;
+      player.stop();
+      playerSection.hidden = false;
+      playerStatus.dataset.tone = 'error';
+      playerStatus.textContent = message.reason === 'playback_ended' ? 'Playback finished; the relay was released.' : 'Playback link expired or revoked.';
+      console.debug('[quicktv-playback] revoke', { eventId: message.event_id });
+    }
   } else if (message.type === 'terminated') {
     cleanupConnection({ nextState: 'terminated', message: `Session ended (${message.reason || 'terminated'}).` });
   } else if (message.type === 'error') {

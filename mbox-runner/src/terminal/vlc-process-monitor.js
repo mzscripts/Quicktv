@@ -77,6 +77,30 @@ function extractStreamUrl(argv) {
   return null;
 }
 
+// A header value is only usable if it can be sent verbatim on one HTTP header line.
+function cleanHeaderValue(value, maxLength = 2048) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength || /[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+// Reads VLC's own request context from its argv. Supports "--opt value" and "--opt=value".
+// Each flag consumes exactly its value, so adjacent flags are never skipped.
+function extractVlcHttpHeaders(argv) {
+  let httpReferrer = null;
+  let httpUserAgent = null;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--http-referrer') { httpReferrer = cleanHeaderValue(argv[i + 1]); i += 1; continue; }
+    if (arg === '--http-user-agent') { httpUserAgent = cleanHeaderValue(argv[i + 1]); i += 1; continue; }
+    if (arg.startsWith('--http-referrer=')) { httpReferrer = cleanHeaderValue(arg.slice('--http-referrer='.length)); continue; }
+    if (arg.startsWith('--http-user-agent=')) { httpUserAgent = cleanHeaderValue(arg.slice('--http-user-agent='.length)); continue; }
+  }
+  if (httpReferrer && !URL_RE.test(httpReferrer)) httpReferrer = null;
+  return { httpReferrer, httpUserAgent };
+}
+
 function hasLocalSidecarUrl(argv) {
   return argv.some((arg) => {
     if (!URL_RE.test(arg)) return false;
@@ -208,11 +232,17 @@ class VlcProcessMonitor {
         if (streamUrl && !(await resolvesToPublicAddress(streamUrl, this.lookup))) streamUrl = null;
         if (record.stopped || record.session.finished) continue;
         let event;
-        if (streamUrl) event = {
-          type: 'playback_ready', event_id: crypto.randomUUID(), source: 'vlc_process',
-          url: streamUrl, format: streamFormat(streamUrl), captured_at: new Date(this.now()).toISOString()
-        };
-        else {
+        if (streamUrl) {
+          event = {
+            type: 'playback_ready', event_id: crypto.randomUUID(), source: 'vlc_process',
+            url: streamUrl, format: streamFormat(streamUrl), captured_at: new Date(this.now()).toISOString()
+          };
+          // VLC's own upstream request context. Relay-internal: the terminal service strips it
+          // before any event reaches the browser.
+          const { httpReferrer, httpUserAgent } = extractVlcHttpHeaders(info.argv);
+          if (httpReferrer) event.httpReferrer = httpReferrer;
+          if (httpUserAgent) event.httpUserAgent = httpUserAgent;
+        } else {
           const sidecarUrl = extractLocalSidecarUrl(info.argv);
           if (sidecarUrl) event = {
             type: 'playback_candidate', event_id: crypto.randomUUID(), source: 'vlc_process',
@@ -251,6 +281,6 @@ class VlcProcessMonitor {
 
 module.exports = {
   VlcProcessMonitor, splitCmdline, parseProcStat, isPublicHttpUrl,
-  extractStreamUrl, streamFormat, isVlcExecutable, isMovieboxExecutable, isMovieboxProcess, hasLocalSidecarUrl,
+  extractStreamUrl, extractVlcHttpHeaders, cleanHeaderValue, streamFormat, isVlcExecutable, isMovieboxExecutable, isMovieboxProcess, hasLocalSidecarUrl,
   extractLocalSidecarUrl, resolvesToPublicAddress
 };

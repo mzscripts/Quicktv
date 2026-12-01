@@ -90,6 +90,23 @@ test('capabilities are random, digest-indexed, session-owned, expire, and revoke
   assert.equal(revoked[1].reason, 'expired');
 });
 
+test('playback leases renew only for their owning session and remain bounded by the lease window', () => {
+  let now = 1_000;
+  const relay = new PlaybackRelay({ origin: 'http://localhost:3000', ttlMs: 10_000, now: () => now });
+  const owner = { finished: false };
+  const stranger = { finished: false };
+  const link = relay.register(owner, 'http://127.0.0.1:34545/https/a.example/movie.mpd');
+  assert.ok(link);
+  now += 9_000;
+  assert.equal(relay.renew(stranger, link.event_id), null);
+  assert.equal(relay.renew(owner, 'another-event'), null);
+  const renewed = relay.renew(owner, link.event_id);
+  assert.equal(Date.parse(renewed.expires_at), now + 10_000);
+  const capability = new URL(link.url).pathname.split('/')[2];
+  now += 10_001;
+  assert.equal(relay.lookup(capability), null, 'renewal grants one bounded interval, not a perpetual bearer token');
+});
+
 test('only a loopback MovieBox sidecar with its HTTP media route can register', () => {
   assert.deepEqual(parseSidecarUrl('http://127.0.0.1:34545/https/cdn.example/movie.mpd'), {
     port: 34545, route: '/https/cdn.example/movie.mpd', search: '', targetAuthority: 'cdn.example', targetScheme: 'https'
@@ -142,6 +159,75 @@ test('forwards DASH requests to the exact local sidecar and rewrites absolute se
   assert.match(output, /media="relative-audio\.m4s"/);
   assert.doesNotMatch(output, /127\.0\.0\.1:34545/);
   assert.match(output, /sig=seg-secret/);
+});
+
+test('upstream HTTP 428 remains a 428 with safe response headers and no secret headers', async () => {
+  const { relay, requests, respond } = mockUpstream();
+  const session = { finished: false };
+  const link = relay.register(session, 'http://127.0.0.1:34545/https/cdn.example/resource/h265/index.mpd?sig=private');
+  const result = await fetchThrough(relay, `${link.url.replace('index.mpd', 'segment.mp4')}?sig=segment`, {
+    headers: { range: 'bytes=0-99', cookie: 'private-cookie', authorization: 'private-auth' }
+  });
+  assert.equal(requests[0].options.path, '/https/cdn.example/resource/h265/segment.mp4?sig=segment');
+  assert.equal(requests[0].options.headers.range, 'bytes=0-99');
+  assert.equal(requests[0].options.headers.cookie, undefined);
+  assert.equal(requests[0].options.headers.authorization, undefined);
+  respond(requests[0], {
+    statusCode: 428,
+    headers: {
+      'content-type': 'application/problem+json',
+      'content-length': '15',
+      'content-range': 'bytes 0-99/1000',
+      'accept-ranges': 'bytes',
+      'set-cookie': 'private-cookie',
+      'www-authenticate': 'private-challenge'
+    },
+    body: '{"status":428}\n'
+  });
+  assert.equal(await result.body, '{"status":428}\n');
+  assert.equal(result.response.status, 428, 'Quicktv must preserve the upstream failure status');
+  assert.equal(result.response.headers['content-type'], 'application/problem+json');
+  assert.equal(result.response.headers['content-range'], 'bytes 0-99/1000');
+  assert.equal(result.response.headers['accept-ranges'], 'bytes');
+  assert.equal(result.response.headers['set-cookie'], undefined);
+  assert.equal(result.response.headers['www-authenticate'], undefined);
+});
+
+test('rewritten video initialization, video media and audio segments reach their authorized sidecar routes', async () => {
+  const { relay, requests, respond } = mockUpstream();
+  const session = { finished: false };
+  const link = relay.register(session, 'http://127.0.0.1:34545/https/cdn.example/dash/manifest.mpd');
+  const capabilityPrefix = link.url.slice(0, link.url.indexOf('/https/'));
+  const notYetAuthorized = await fetchThrough(relay, `${capabilityPrefix}/https/cdn.example/resource/h265/1.mp4`);
+  assert.equal(notYetAuthorized.response.status, 404);
+  const manifestResult = await fetchThrough(relay, link.url);
+  respond(requests[0], {
+    headers: { 'content-type': 'application/dash+xml' },
+    body: `<MPD><Period><AdaptationSet contentType="video"><Representation><BaseURL>http://127.0.0.1:34545/https/cdn.example/resource/</BaseURL><SegmentTemplate initialization="h265/init.mp4?sig=video-init" media="h265/$Number$.mp4?sig=video-segment"/></Representation></AdaptationSet><AdaptationSet contentType="audio"><Representation><SegmentTemplate initialization="audio/init.mp4?sig=audio-init" media="audio/$Number$.mp4?sig=audio-segment"/></Representation></AdaptationSet></Period></MPD>`
+  });
+  const rewritten = await manifestResult.body;
+  assert.match(rewritten, new RegExp(`http://localhost:3000/playback/${new URL(link.url).pathname.split('/')[2]}/https/cdn.example/resource/`));
+  assert.match(rewritten, /h265\/\$Number\$\.mp4\?sig=video-segment/);
+  assert.match(rewritten, /audio\/\$Number\$\.mp4\?sig=audio-segment/);
+
+  const requestsToCheck = [
+    { path: 'resource/h265/init.mp4?sig=video-init', statusCode: 206, contentType: 'video/mp4', body: 'video-init' },
+    { path: 'resource/h265/1.mp4?sig=video-segment', statusCode: 200, contentType: 'video/mp4', body: 'video-segment' },
+    { path: 'resource/audio/1.mp4?sig=audio-segment', statusCode: 200, contentType: 'audio/mp4', body: 'audio-segment' }
+  ];
+  for (const [index, item] of requestsToCheck.entries()) {
+    const result = await fetchThrough(relay, `${capabilityPrefix}/https/cdn.example/${item.path}`);
+    const upstream = requests[index + 1];
+    assert.equal(upstream.options.path, `/https/cdn.example/${item.path}`);
+    respond(upstream, {
+      statusCode: item.statusCode,
+      headers: { 'content-type': item.contentType, ...(item.statusCode === 206 ? { 'content-range': 'bytes 0-9/100' } : {}) },
+      body: item.body
+    });
+    assert.equal(result.response.status, item.statusCode);
+    assert.equal(result.response.headers['content-type'], item.contentType);
+    assert.equal(await result.body, item.body);
+  }
 });
 
 test('relative manifest references remain capability-scoped and subtitle sidecar routes are learned from XML', async () => {
@@ -210,6 +296,9 @@ test('rejects unregistered loopback references in MPDs and rejects invalid produ
   assert.throws(() => rewriteDashManifest('<MPD><BaseURL>http://127.0.0.1:9999/https/cdn.example/a.m4s</BaseURL></MPD>', record), /unregistered local proxy/);
   assert.equal(configuredOrigin({ NODE_ENV: 'production' }), null);
   assert.throws(() => configuredOrigin({ NODE_ENV: 'production', PLAYBACK_PUBLIC_ORIGIN: 'http://runner.example' }), /HTTPS/);
+  // Local Docker is served over http on loopback; that origin cannot expose a capability off-machine.
+  assert.equal(configuredOrigin({ NODE_ENV: 'production', PLAYBACK_PUBLIC_ORIGIN: 'http://localhost:3000' }), 'http://localhost:3000');
+  assert.equal(configuredOrigin({ NODE_ENV: 'production', PLAYBACK_PUBLIC_ORIGIN: 'http://127.0.0.1:3000' }), 'http://127.0.0.1:3000');
   relay.revokeSession(session);
   assert.ok(link);
 });
@@ -245,6 +334,64 @@ test('capability concurrency is bounded without crossing sidecar ports', async (
     assert.equal(result.response.status, null);
   }
   assert.equal(new Set(requests.map((request) => request.options.port)).size, 3);
+});
+
+test('a direct public MP4 capture becomes one single-file capability with no open proxy', async () => {
+  const { relay, requests, respond } = mockUpstream();
+  const session = { finished: false };
+  const signed = 'https://cdn.example/h265/movie.mp4?token=private-signature&expires=1';
+  const link = relay.registerDirect(session, signed, { captured_at: '2026-12-01T12:00:00.000Z' });
+  assert.ok(link);
+  assert.equal(link.format, 'mp4');
+  assert.match(link.url, /^http:\/\/localhost:3000\/playback\/[A-Za-z0-9_-]{43}\/h265\/movie\.mp4$/);
+  assert.doesNotMatch(link.url, /private-signature/);
+
+  const { response, body } = await fetchThrough(relay, link.url, { headers: { range: 'bytes=0-99', cookie: 'must-not-forward' } });
+  assert.equal(requests[0].options.hostname, 'cdn.example');
+  assert.equal(requests[0].options.path, '/h265/movie.mp4?token=private-signature&expires=1');
+  assert.equal(requests[0].options.headers.range, 'bytes=0-99');
+  assert.equal(requests[0].options.headers.cookie, undefined);
+  assert.equal(typeof requests[0].options.lookup, 'function', 'direct targets are re-resolved through the public-address guard');
+  respond(requests[0], { statusCode: 206, headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-99/1000' }, body: 'x'.repeat(100) });
+  await body;
+  assert.equal(response.status, 206);
+  assert.equal(response.headers['content-type'], 'video/mp4');
+  assert.equal(response.headers['cache-control'], 'private, no-store');
+
+  const otherFile = await fetchThrough(relay, link.url.replace('movie.mp4', 'other.mp4'));
+  assert.equal(otherFile.response.status, 404);
+  assert.equal(requests.length, 1, 'the capability cannot fetch any other path');
+
+  relay.revokeSession(session);
+  assert.equal((await fetchThrough(relay, link.url)).response.status, 410);
+});
+
+test('direct capabilities refuse manifests, local targets and credentials', () => {
+  const relay = new PlaybackRelay({ origin: 'http://localhost:3000' });
+  const session = { finished: false };
+  for (const url of [
+    'https://cdn.example/dash/movie.mpd',
+    'https://cdn.example/live/index.m3u8',
+    'http://127.0.0.1:34545/https/cdn.example/movie.mp4',
+    'http://10.0.0.2/movie.mp4',
+    'http://localhost/movie.mp4',
+    'https://user:pass@cdn.example/movie.mp4',
+    'javascript:alert(1)',
+    'not a url'
+  ]) assert.equal(relay.registerDirect(session, url), null, url);
+  assert.equal(relay.records.size, 0);
+});
+
+test('direct upstream redirects are rejected without forwarding a signed Location header', async () => {
+  const { relay, requests, respond } = mockUpstream();
+  const session = { finished: false };
+  const link = relay.registerDirect(session, 'https://cdn.example/movie.mp4?sig=secret');
+  const result = await fetchThrough(relay, link.url);
+  respond(requests[0], { statusCode: 302, headers: { location: 'https://other.example/movie.mp4?sig=redirect-secret' } });
+  const body = await result.body;
+  assert.equal(result.response.status, 502);
+  assert.doesNotMatch(JSON.stringify(result.response.headers), /other\.example|redirect-secret/);
+  assert.match(body, /redirected upstream/);
 });
 
 test('valid relay requests refresh activity for the owning terminal session', async () => {
