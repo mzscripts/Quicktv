@@ -1,6 +1,6 @@
-# MovieBox Remote Runner
+# QuickMP4
 
-MovieBox Remote Runner provides the actual MovieBox-TUI through a constrained browser PTY and plays supported VLC-captured media through a same-origin Quicktv relay. MovieBox remains responsible for discovery and selection; upstream media URLs and credentials stay server-side.
+QuickMP4 provides the actual MovieBox-TUI through a constrained browser PTY and plays supported VLC-captured media through a same-origin Quicktv relay. MovieBox remains responsible for discovery and selection; upstream media URLs and credentials stay server-side.
 
 ## Temporary open-access development mode
 
@@ -13,11 +13,11 @@ The application explicitly enables this mode only when `OPEN_ACCESS_MODE` is exa
 ## Local Docker
 
 ```sh
-docker build -t mbox-runner .
+docker build -t quickmp4 .
 docker run --rm -p 3000:3000 \
   -e OPEN_ACCESS_MODE=true \
   -e PLAYBACK_PUBLIC_ORIGIN=http://localhost:3000 \
-  mbox-runner
+  quickmp4
 ```
 
 Open `http://localhost:3000/`. xterm.js connects and MovieBox-TUI starts automatically. If it cannot launch, the terminal shows the launch error and the page offers a retry. The page reconnects with a fresh ticket after a dropped connection without clearing an active browser playback session. Set `PORT` to override the default port 3000.

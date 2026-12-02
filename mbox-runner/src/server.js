@@ -11,7 +11,7 @@ const { runOne } = require('./services/safe-commands');
 const { TerminalService } = require('./services/terminal');
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
-const SERVICE = 'mbox-runner';
+const SERVICE = 'quickmp4';
 const VERSION = require('../package.json').version;
 // Open access is deliberately opt-in; an absent or unrecognized value stays restricted.
 const OPEN_ACCESS_MODE = process.env.OPEN_ACCESS_MODE === 'true';

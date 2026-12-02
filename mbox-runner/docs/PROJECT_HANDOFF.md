@@ -60,13 +60,13 @@ If another AI assistant continues development these files must be inspected in o
 
 ```bash
 # Build the Docker image
-docker build -t mbox-runner /Users/mz/Documents/Projects/Quicktv/mbox-runner
+docker build -t quickmp4 /Users/mz/Documents/Projects/Quicktv/mbox-runner
 
 # Run with open-access mode (development only)
 docker run -p 3000:3000 \
   -e OPEN_ACCESS_MODE=true \
   -e PLAYBACK_PUBLIC_ORIGIN=http://localhost:3000 \
-  mbox-runner
+  quickmp4
 ```
 
 ### Checking Health
@@ -187,7 +187,7 @@ docker logs -f <container_id>
 ### Testing Render Deployment
 
 ```bash
-# 1. Push the mbox-runner directory to a GitHub repository
+# 1. Push the quickmp4 directory to a GitHub repository
 # 2. In Render Dashboard: New > Blueprint
 # 3. Connect repo, select branch
 # 4. Confirm service: Docker, Free plan, Singapore, /health health check
@@ -318,7 +318,7 @@ docker logs -f <container_id>
 | Domain | `localhost:3000` | `https://<service>.onrender.com` |
 | WebSocket | `ws://localhost:3000/ws/terminal` | `wss://<service>.onrender.com/ws/terminal` |
 
-1. Local Docker: `docker build -t mbox-runner . && docker run -p 3000:3000 -e OPEN_ACCESS_MODE=true -e PLAYBACK_PUBLIC_ORIGIN=http://localhost:3000 mbox-runner`
+1. Local Docker: `docker build -t quickmp4 . && docker run -p 3000:3000 -e OPEN_ACCESS_MODE=true -e PLAYBACK_PUBLIC_ORIGIN=http://localhost:3000 quickmp4`
 2. Render deployment: Push repo to GitHub Render New Blueprint connect repo select branch confirm service Docker free plan Singapore /health health check set env vars `OPEN_ACCESS_MODE=true`, `PLAYBACK_PUBLIC_ORIGIN=https://<service>.onrender.com` apply verify health check
 3. Before public release: Set `OPEN_ACCESS_MODE=false` set strong `RUNNER_TEST_TOKEN` restore authenticated browser flow
 

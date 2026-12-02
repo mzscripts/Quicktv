@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: quicktv-mbox-runner
+    name: quickmp4
     runtime: docker
     plan: free
     region: singapore
@@ -14,6 +14,8 @@ services:
         value: "true"
       - key: PLAYBACK_PUBLIC_ORIGIN
         sync: false
+      - key: RUNNER_TEST_TOKEN
+        generateValue: true
       - key: RUNNER_DIAGNOSTICS
         value: "1"
       - key: RUNNER_DIAGNOSTICS_INTERVAL_MS

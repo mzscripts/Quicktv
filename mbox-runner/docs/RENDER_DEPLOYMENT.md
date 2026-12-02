@@ -10,16 +10,16 @@ For an existing Render service, set `OPEN_ACCESS_MODE=true`, remove `RUNNER_TEST
 
 ## Before you start
 
-- Push the `mbox-runner` directory to a Git repository yourself.
+- Push the `quickmp4` directory to a Git repository yourself.
 - Choose the service's public HTTPS origin for `PLAYBACK_PUBLIC_ORIGIN`.
 
 ## Create the service
 
 1. Sign in to Render and choose **New > Blueprint**.
 2. Connect the repository containing the project and select the branch to deploy.
-3. Confirm Render detects `render.yaml` and lists exactly one web service named `mbox-runner`.
+3. Confirm Render detects `render.yaml` and lists exactly one web service named `quickmp4`.
 4. Confirm the service uses Docker, the Free plan, Singapore region, and `/health` as its health check path.
-5. Set `PLAYBACK_PUBLIC_ORIGIN` to the service's public HTTPS origin, for example `https://mbox-runner.onrender.com`. Confirm `OPEN_ACCESS_MODE=true`; no `RUNNER_TEST_TOKEN` is needed in this temporary mode.
+5. Set `PLAYBACK_PUBLIC_ORIGIN` to the service's public HTTPS origin, for example `https://quickmp4.onrender.com`. Confirm `OPEN_ACCESS_MODE=true`; no `RUNNER_TEST_TOKEN` is needed in this temporary mode.
 6. Apply the Blueprint. Wait for the first deploy and verify Render marks the health check successful.
 
 ## Check the deployment
@@ -31,7 +31,7 @@ To restore restricted mode before public release, set `OPEN_ACCESS_MODE=false` (
 The command-line diagnostics and terminal clients require the runner token when restricted mode is active:
 
 ```sh
-export RUNNER_URL="https://YOUR-SERVICE.onrender.com"
+export RUNNER_URL="https://YOUR-quickmp4.onrender.com"
 read -s RUNNER_TEST_TOKEN
 export RUNNER_TEST_TOKEN
 python3 scripts/test_render.py
